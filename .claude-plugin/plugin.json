@@ -1,6 +1,6 @@
 {
   "name": "unity-rt",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Run a Unity 6 project in an isolated batchmode copy, watch it live with the user, pause, step, break on conditions and inspect runtime values.",
   "author": {
     "name": "FuJiGraphics",

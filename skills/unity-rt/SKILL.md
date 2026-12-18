@@ -9,6 +9,7 @@ description: Unity 6 프로젝트를 원본과 사용자 에디터를 건드리�
 
 - 원본 프로젝트를 APFS clone 으로 복사한 **슬롯** `~/.unity-rt/slots/<슬롯>/project` 를 창 없는 batchmode 에디터로 연다
 - 원본 프로젝트 파일과 사용자가 연 Unity 에디터는 건드리지 않는다
+- 사본은 제품 이름에 ` (rt)` 를 붙여 PlayerPrefs, persistentDataPath 를 원본과 분리한다. 그래서 사본 Play 는 처음 설치한 상태(로그인 정보, 저장 파일 없음)로 시작한다
 - 게임 화면은 웹 뷰어(localhost)로 사용자와 같이 본다
 - 런타임 조작은 공식 Unity CLI(`unity command`)로 한다
 

@@ -99,6 +99,7 @@ export function createSlot(sourcePath: string, name?: string): Slot {
   }
 
   const slot: Slot = { name: slotName, source, project, editorVersion }
+  isolateProduct(slot)
   saveSlot(slot)
   return slot
 }
@@ -158,6 +159,8 @@ export async function startEditor(slot: Slot): Promise<Slot> {
     verifyPipelinePort(slot)
     return slot
   }
+  // 이 기능 전에 만든 사본도 에디터를 띄우기 전에 분리한다
+  isolateProduct(slot)
   const port = await pinPipelinePort(slot.project)
   rmSync(join(slot.project, PIPELINE_PORT_FILE), { force: true })
   const bin = editorBinary(editorAppPath(slot.editorVersion))
@@ -173,6 +176,30 @@ export async function startEditor(slot: Slot): Promise<Slot> {
   // 지정한 포트를 읽지 않는 pipeline 버전이면 자동 배정 포트로 뜬다. 혼자 쓰는 것은 위에서 확인했으므로 알리기만 한다
   if (actual !== port) console.log(`[rt] 주의: 이 pipeline 버전은 지정 포트(${port})를 쓰지 않고 ${actual} 을 씀`)
   return slot
+}
+
+const PROJECT_SETTINGS = 'ProjectSettings/ProjectSettings.asset'
+const PRODUCT_SUFFIX = ' (rt)'
+
+/**
+ * [사본 로컬 데이터를 원본과 분리]
+ * - 에디터의 PlayerPrefs(~/Library/Preferences/unity.<회사>.<제품>.plist)와 persistentDataPath 는
+ *   회사 이름, 제품 이름으로 정해진다. 사본도 같은 이름이면 원본 에디터와 로그인 정보, 저장 파일을 같이 쓴다
+ * - 원본 ProjectSettings.asset 의 productName 에 PRODUCT_SUFFIX 를 붙여 사본에 쓴다. 다른 줄은 원본 그대로
+ * - 반환값: 사본 파일을 바꿨으면 true
+ */
+function isolateProduct(slot: Slot): boolean {
+  const src = readFileSync(join(slot.source, PROJECT_SETTINGS), 'utf8')
+  const m = src.match(/^(\s*productName: )(.*)$/m)
+  if (!m) throw new Error(`${PROJECT_SETTINGS} 에 productName 없음`)
+  const value = m[2].trimEnd()
+  const quoted = /^(['"]).*\1$/.test(value)
+  const isolated = quoted ? value.slice(0, -1) + PRODUCT_SUFFIX + value.slice(-1) : value + PRODUCT_SUFFIX
+  const text = src.replace(m[0], m[1] + isolated)
+  const dst = join(slot.project, PROJECT_SETTINGS)
+  if (existsSync(dst) && readFileSync(dst, 'utf8') === text) return false
+  writeFileSync(dst, text)
+  return true
 }
 
 // 원본 변경을 사본에 반영할 폴더. Library 는 사본 에디터 것이므로 가져오지 않는다
@@ -195,6 +222,7 @@ export function syncSlot(slot: Slot): string[] {
     // 자산이 지워져 남은 .meta 는 Unity 가 refresh 때 지운다
     const args = ['-a', '--delete', '--filter', 'P *.meta', '--itemize-changes']
     if (d === 'Packages') args.push('--exclude', '/manifest.json', '--exclude', '/packages-lock.json')
+    if (d === 'ProjectSettings') args.push('--exclude', '/ProjectSettings.asset')
     const out = execFileSync('rsync', [...args, `${join(slot.source, d)}/`, `${join(slot.project, d)}/`], { encoding: 'utf8' })
     for (const line of out.split('\n')) {
       // itemize 형식: "<변경 플래그> <경로>". 디렉터리 시각만 바뀐 줄(.d)은 뺀다
@@ -212,6 +240,7 @@ export function syncSlot(slot: Slot): string[] {
     writeFileSync(slotManifestPath, text)
     changed.push('Packages/manifest.json')
   }
+  if (isolateProduct(slot)) changed.push(PROJECT_SETTINGS)
   return changed
 }
 
