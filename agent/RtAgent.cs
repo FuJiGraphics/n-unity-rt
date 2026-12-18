@@ -70,6 +70,9 @@ namespace UnityRt
             AssemblyReloadEvents.beforeAssemblyReload += Stop;
             EditorApplication.playModeStateChanged -= OnPlayModeChanged;
             EditorApplication.playModeStateChanged += OnPlayModeChanged;
+            // Play 도중 재주입되면 EnteredPlayMode 를 이미 지나쳤으므로 여기서 적용
+            if (EditorApplication.isPlaying && _targetFrameRate > 0)
+                Application.targetFrameRate = _targetFrameRate;
             return "started on " + port;
         }
 
@@ -188,6 +191,28 @@ namespace UnityRt
             return tcs.Task.Result;
         }
 
+        /// <summary>
+        /// [Play 시작]
+        /// - 열린 씬이 저장되지 않은 빈 씬이면 Build Settings 의 첫 활성 씬을 연다 (batchmode 에디터는 빈 씬으로 열림)
+        /// - 반환값: 연 씬 경로를 담은 JSON
+        /// </summary>
+        static string Play()
+        {
+            string opened = null;
+            if (string.IsNullOrEmpty(UnityEngine.SceneManagement.SceneManager.GetActiveScene().path))
+            {
+                foreach (var s in EditorBuildSettings.scenes)
+                {
+                    if (!s.enabled) continue;
+                    UnityEditor.SceneManagement.EditorSceneManager.OpenScene(s.path);
+                    opened = s.path;
+                    break;
+                }
+            }
+            EditorApplication.isPlaying = true;
+            return "{\"ok\":true,\"openedScene\":" + (opened == null ? "null" : "\"" + opened + "\"") + "}";
+        }
+
         static string StateJson()
         {
             int jpegFrame;
@@ -196,6 +221,7 @@ namespace UnityRt
                    "\"isPlaying\":" + (EditorApplication.isPlaying ? "true" : "false") +
                    ",\"isPaused\":" + (EditorApplication.isPaused ? "true" : "false") +
                    ",\"frame\":" + Time.frameCount +
+                   ",\"scene\":\"" + UnityEngine.SceneManagement.SceneManager.GetActiveScene().path + "\"" +
                    ",\"shownFrame\":" + jpegFrame +
                    ",\"streamFps\":" + StreamFps().ToString("F1", System.Globalization.CultureInfo.InvariantCulture) +
                    ",\"clients\":" + Volatile.Read(ref _streamClients) +
@@ -233,7 +259,7 @@ namespace UnityRt
                 switch (method + " " + path)
                 {
                     case "GET /state": body = OnMain(StateJson); break;
-                    case "POST /play": body = OnMain(() => { EditorApplication.isPlaying = true; return "{\"ok\":true}"; }); break;
+                    case "POST /play": body = OnMain(Play); break;
                     case "POST /stop": body = OnMain(() => { EditorApplication.isPlaying = false; return "{\"ok\":true}"; }); break;
                     case "POST /pause": body = OnMain(() => { EditorApplication.isPaused = true; return StateJson(); }); break;
                     case "POST /resume": body = OnMain(() => { EditorApplication.isPaused = false; return StateJson(); }); break;
