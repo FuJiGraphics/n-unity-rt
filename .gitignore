@@ -1,0 +1,10 @@
+node_modules/
+.DS_Store
+# Unity
+samples/*/[Ll]ibrary/
+samples/*/[Tt]emp/
+samples/*/[Ll]ogs/
+samples/*/[Uu]ser[Ss]ettings/
+samples/*/*.csproj
+samples/*/*.sln
+samples/*/*.slnx

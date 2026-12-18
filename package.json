@@ -1,0 +1,9 @@
+{
+  "name": "unity-rt",
+  "version": "0.0.1",
+  "description": "AI 와 사람이 함께 보는 Unity 런타임 디버깅 도구",
+  "type": "module",
+  "bin": { "rt": "bin/rt.ts" },
+  "engines": { "node": ">=23.6" },
+  "license": "MIT"
+}
