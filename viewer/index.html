@@ -80,7 +80,8 @@
       const r = await fetch('/api/state', { cache: 'no-store' })
       if (!r.ok) throw new Error(r.status)
       state = await r.json()
-      if (!streamOn) startStream()
+      // 에이전트가 다시 주입되면 이전 스트림은 끝나지만 img 는 오류를 내지 않는다. 연결 수가 0 이면 다시 붙인다
+      if (!streamOn || state.clients === 0) startStream()
     } catch {
       state = null
       streamOn = false

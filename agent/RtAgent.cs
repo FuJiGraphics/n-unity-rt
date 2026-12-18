@@ -104,9 +104,15 @@ namespace UnityRt
             {
                 try { a(); } catch (Exception e) { _lastError = e.Message; }
             }
+            double now = Clock.Elapsed.TotalMilliseconds;
+            // 다른 경로(Unity 내부)로 Game 창이 생겨도 0.5초 안에 닫는다
+            if (now - _lastWindowCheckMs > 500)
+            {
+                _lastWindowCheckMs = now;
+                CloseGameViews();
+            }
             if (Volatile.Read(ref _streamClients) == 0) return;
 
-            double now = Clock.Elapsed.TotalMilliseconds;
             int gameFrame = Time.frameCount;
             bool paused = EditorApplication.isPlaying && EditorApplication.isPaused;
             // 일시정지 중에는 프레임이 바뀔 때만 (1프레임 진행 직후) 다시 찍는다
@@ -115,6 +121,22 @@ namespace UnityRt
             if (Volatile.Read(ref _readbackInFlight) > 1) return;
             _lastCaptureMs = now;
             Capture(gameFrame);
+        }
+
+        static readonly Type GameViewType = typeof(EditorWindow).Assembly.GetType("UnityEditor.GameView");
+        static double _lastWindowCheckMs;
+
+        /// <summary>
+        /// [batchmode 에디터의 Game 창 닫기]
+        /// - 일시정지를 풀면 Unity 가 Play 화면용 Game 창을 찾고, 없으면 새로 만들어 화면에 띄운다 (batchmode 도 동일, 실측)
+        /// - 캡처는 카메라를 직접 렌더하므로 Game 창이 필요 없다
+        /// - GUI 에디터에 주입된 경우 사용자의 창이므로 건드리지 않는다
+        /// </summary>
+        static void CloseGameViews()
+        {
+            if (!Application.isBatchMode || GameViewType == null) return;
+            foreach (var o in Resources.FindObjectsOfTypeAll(GameViewType))
+                ((EditorWindow)o).Close();
         }
 
         static Camera FindCamera()
@@ -262,7 +284,7 @@ namespace UnityRt
                     case "POST /play": body = OnMain(Play); break;
                     case "POST /stop": body = OnMain(() => { EditorApplication.isPlaying = false; return "{\"ok\":true}"; }); break;
                     case "POST /pause": body = OnMain(() => { EditorApplication.isPaused = true; return StateJson(); }); break;
-                    case "POST /resume": body = OnMain(() => { EditorApplication.isPaused = false; return StateJson(); }); break;
+                    case "POST /resume": body = OnMain(() => { EditorApplication.isPaused = false; CloseGameViews(); return StateJson(); }); break;
                     case "POST /step":
                         body = OnMain(() =>
                         {
