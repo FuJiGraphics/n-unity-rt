@@ -1,14 +1,44 @@
 // 웹 뷰어 서버: 뷰어 페이지를 주고, /api/* 를 슬롯 에이전트로 넘긴다
 // 에이전트가 도메인 리로드로 내려가면 다시 주입한다
-import { readFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { openSync, readFileSync } from 'node:fs'
 import { createServer, request } from 'node:http'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { agentState, injectAgent } from './agent.ts'
-import { isAlive, loadSlot } from './slot.ts'
+import { freePort } from './net.ts'
+import { isAlive, loadSlot, saveSlot, type Slot, slotDir, viewerMarker } from './slot.ts'
 import { unity } from './unity.ts'
 
-const VIEWER = join(dirname(fileURLToPath(import.meta.url)), '..', 'viewer', 'index.html')
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const VIEWER = join(ROOT, 'viewer', 'index.html')
+
+/**
+ * [뷰어 서버를 백그라운드로 실행]
+ * - rt view 를 detached 로 띄우고 응답할 때까지 기다린다. 이미 떠 있으면 그대로 쓴다
+ * - 출력은 슬롯 폴더의 viewer.log
+ * - 반환값: 뷰어 URL
+ */
+export async function spawnViewer(slot: Slot): Promise<string> {
+  if (!isAlive(slot.viewerPid, viewerMarker(slot.name))) {
+    const port = slot.viewerPort ?? await freePort()
+    const log = openSync(join(slotDir(slot.name), 'viewer.log'), 'a')
+    const child = spawn(process.execPath, [join(ROOT, 'bin', 'rt.ts'), 'view', slot.name, '--port', String(port)], {
+      detached: true, stdio: ['ignore', log, log],
+    })
+    child.unref()
+    slot.viewerPid = child.pid
+    slot.viewerPort = port
+    saveSlot(slot)
+  }
+  const url = `http://127.0.0.1:${slot.viewerPort}/`
+  for (let i = 0; i < 50; i++) {
+    const ok = await fetch(url, { signal: AbortSignal.timeout(500) }).then(r => r.ok, () => false)
+    if (ok) return url
+    await new Promise(r => setTimeout(r, 100))
+  }
+  throw new Error(`뷰어가 응답하지 않음. 로그: ${join(slotDir(slot.name), 'viewer.log')}`)
+}
 
 export function serveViewer(slotName: string, port: number): void {
   let reinjecting = false

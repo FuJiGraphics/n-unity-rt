@@ -2,9 +2,9 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
-import { createServer } from 'node:net'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { freePort } from './net.ts'
 import { RT_HOME, type Slot, saveSlot } from './slot.ts'
 import { editorAppPath, scriptEval } from './unity.ts'
 
@@ -38,17 +38,6 @@ export function buildAgent(editorVersion: string): string {
     `-out:${out}`, ...refs.map(r => `-r:${r}`), AGENT_SRC,
   ], { stdio: ['ignore', 'pipe', 'pipe'] })
   return out
-}
-
-export function freePort(): Promise<number> {
-  return new Promise((res, rej) => {
-    const s = createServer()
-    s.once('error', rej)
-    s.listen(0, '127.0.0.1', () => {
-      const port = (s.address() as { port: number }).port
-      s.close(() => res(port))
-    })
-  })
 }
 
 /**
