@@ -12,7 +12,7 @@ const SLOTS = join(RT_HOME, 'slots')
 // 사본에 가져갈 폴더. Temp, Logs, .git 은 가져가지 않는다
 const CLONE_DIRS = ['Assets', 'Packages', 'ProjectSettings', 'Library', 'UserSettings']
 // 원본 에디터의 실행 흔적. 남아 있으면 사본 에디터가 원본 에디터와 포트, 잠금을 다툰다
-const STALE_FILES = ['Library/EditorInstance.json', 'Library/ilpp.pid']
+const STALE_FILES = ['Library/EditorInstance.json', 'Library/ilpp.pid', 'Library/Pipeline/.unity-pipeline-port']
 
 export type Slot = {
   name: string

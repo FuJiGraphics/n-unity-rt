@@ -35,7 +35,7 @@ export function serveViewer(slotName: string, port: number): void {
     const url = req.url ?? '/'
     if (url === '/' || url === '/index.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(readFileSync(VIEWER).toString().replace('__SLOT__', slotName))
+      res.end(readFileSync(VIEWER).toString().replaceAll('__SLOT__', slotName))
       return
     }
     if (url.startsWith('/api/')) {
@@ -51,7 +51,8 @@ export function serveViewer(slotName: string, port: number): void {
         if (!res.headersSent) res.writeHead(502)
         res.end('{"error":"agent unreachable"}')
       })
-      req.on('close', () => upstream.destroy())
+      // 뷰어 쪽 연결이 끊기면 (스트림 탭 닫기 등) 에이전트 연결도 닫는다. req 의 close 는 본문을 다 읽으면 바로 발생하므로 res 기준
+      res.on('close', () => upstream.destroy())
       req.pipe(upstream)
       return
     }

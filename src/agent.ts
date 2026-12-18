@@ -59,7 +59,12 @@ export function freePort(): Promise<number> {
 export async function injectAgent(slot: Slot): Promise<string> {
   const dll = buildAgent(slot.editorVersion)
   const port = slot.agentPort ?? await freePort()
-  const code = `var asm = System.Reflection.Assembly.LoadFrom(${JSON.stringify(dll)});
+  // 이전 빌드의 에이전트가 같은 도메인에 남아 포트를 잡고 있으면 먼저 내린다 (dll 이 바뀌면 타입도 다른 타입)
+  const code = `foreach (var a in System.AppDomain.CurrentDomain.GetAssemblies()) {
+  if (!a.GetName().Name.StartsWith("UnityRt.Agent") || a.Location == ${JSON.stringify(dll)}) continue;
+  a.GetType("UnityRt.Agent")?.GetMethod("Stop")?.Invoke(null, null);
+}
+var asm = System.Reflection.Assembly.LoadFrom(${JSON.stringify(dll)});
 return (string)asm.GetType("UnityRt.Agent").GetMethod("Start").Invoke(null, new object[] { ${port} });`
   const result = scriptEval(slot.project, code)
   slot.agentPort = port
