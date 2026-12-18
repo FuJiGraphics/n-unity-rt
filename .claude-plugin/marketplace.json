@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "unity-rt",
+  "description": "Unity runtime debugging with a live shared view, run in an isolated copy of the project.",
+  "owner": {
+    "name": "FuJiGraphics",
+    "url": "https://github.com/FuJiGraphics"
+  },
+  "plugins": [
+    {
+      "name": "unity-rt",
+      "description": "Run a Unity 6 project in an isolated batchmode copy, watch it live with the user, pause, step, break on conditions and inspect runtime values.",
+      "source": "./",
+      "category": "development"
+    }
+  ]
+}
