@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { agentState, injectAgent } from './agent.ts'
 import { freePort } from './net.ts'
-import { isAlive, loadSlot, saveSlot, type Slot, slotDir, viewerMarker } from './slot.ts'
+import { isAlive, loadSlot, saveSlot, type Slot, slotDir, verifySlotPorts, viewerMarker } from './slot.ts'
 import { unity } from './unity.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -42,11 +42,16 @@ export async function spawnViewer(slot: Slot): Promise<string> {
 
 export function serveViewer(slotName: string, port: number): void {
   let reinjecting = false
+  let ticks = 0
 
   // 에이전트 감시: 응답이 없고 에디터가 ready 면 다시 주입
   const watch = async () => {
     const slot = loadSlot(slotName)
     if (reinjecting || !isAlive(slot.editorPid, slot.project)) return
+    // 10초마다 포트 충돌 검사. 컴파일, Play 뒤에 패키지가 프로세스를 다시 띄울 수 있다
+    if (++ticks % 5 === 0) {
+      try { verifySlotPorts(slot) } catch (e) { console.log(`[rt] ${(e as Error).message}`); return }
+    }
     if (await agentState(slot)) return
     const st = unity(['status', '--project-path', slot.project, '--format', 'json'], 10_000)
     if (!st.ok || !st.stdout.includes('"state": "ready"')) return

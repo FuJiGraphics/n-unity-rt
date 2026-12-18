@@ -3,7 +3,7 @@
 import { agentState, injectAgent } from '../src/agent.ts'
 import { freePort } from '../src/net.ts'
 import { basename, resolve } from 'node:path'
-import { createSlot, isAlive, loadSlot, lockSlot, startEditor, stopSlot, syncSlot, viewerMarker } from '../src/slot.ts'
+import { createSlot, isAlive, loadSlot, lockSlot, startEditor, stopSlot, syncSlot, verifySlotPorts, viewerMarker } from '../src/slot.ts'
 import { unity } from '../src/unity.ts'
 import { serveViewer, spawnViewer } from '../src/view.ts'
 
@@ -65,11 +65,16 @@ async function run(): Promise<void> {
       const slot = createSlot(positional[0], flag('name'))
       console.log(`[rt] 사본: ${slot.project} (${Date.now() - t}ms)`)
       t = Date.now()
+      if (isAlive(slot.editorPid, slot.project))
+        console.log(`[rt] 주의: 슬롯 ${slot.name} 에디터가 이미 실행 중이라 그대로 씀. 다른 세션이 쓰는 중일 수 있음 (따로 쓰려면 --name 으로 다른 슬롯)`)
       await startEditor(slot)
       console.log(`[rt] 에디터 ready: pid ${slot.editorPid} (${Date.now() - t}ms)`)
       t = Date.now()
       console.log(`[rt] 에이전트: ${await injectAgent(slot)} (${Date.now() - t}ms)`)
       console.log(`[rt] 뷰어: ${await spawnViewer(slot)}`)
+      // 패키지가 ready 뒤에 띄우는 프로세스(relay 등)까지 보려고 잠시 기다렸다가 한 번 더 검사한다. 이후는 뷰어가 주기적으로 검사
+      await sleep(5000)
+      verifySlotPorts(slot)
       console.log(`[rt] 사본 경로 (unity command --project-path 에 사용): ${slot.project}`)
       break
     }
@@ -88,6 +93,7 @@ async function run(): Promise<void> {
       }
       // 도메인 리로드로 에이전트가 내려갔으면 다시 올린다 (뷰어가 떠 있으면 뷰어도 2초 안에 올린다. 늦게 올린 쪽이 이전 것을 내린다)
       if (!await agentState(slot)) console.log(`[rt] 에이전트: ${await injectAgent(slot)}`)
+      verifySlotPorts(slot)
       break
     }
     case 'view': {

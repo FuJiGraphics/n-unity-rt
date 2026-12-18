@@ -17,12 +17,51 @@ export function freePort(): Promise<number> {
   })
 }
 
+export type ListenSocket = { pid: number, addr: string, port: number }
+
 /**
- * [포트를 LISTEN 중인 프로세스]
- * - 주소(127.0.0.1, *, ::1)를 가리지 않고 모은다
- * - 반환값: pid 목록 (없으면 빈 배열)
+ * [LISTEN 소켓 목록]
+ * - pids 를 주면 그 프로세스들만, 없으면 볼 수 있는 모든 프로세스
+ * - addr: 127.0.0.1, *, [::1] 처럼 lsof 가 보여 주는 주소
  */
-export function listeners(port: number): number[] {
-  const r = spawnSync('lsof', ['-nP', '-t', `-iTCP:${port}`, '-sTCP:LISTEN'], { encoding: 'utf8' })
-  return [...new Set(r.stdout.split('\n').filter(Boolean).map(Number))]
+export function listenSockets(pids?: number[]): ListenSocket[] {
+  const args = ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pn']
+  if (pids) args.unshift('-a', '-p', pids.join(','))
+  const r = spawnSync('lsof', args, { encoding: 'utf8' })
+  const out: ListenSocket[] = []
+  let pid = 0
+  for (const line of r.stdout.split('\n')) {
+    if (line.startsWith('p')) pid = Number(line.slice(1))
+    else if (line.startsWith('n')) {
+      const i = line.lastIndexOf(':')
+      out.push({ pid, addr: line.slice(1, i), port: Number(line.slice(i + 1)) })
+    }
+  }
+  return out
+}
+
+/**
+ * [프로세스 묶음 pid]
+ * - root 와 그 자손, 그리고 실행 파일이 project 안에 있거나 -projectPath 가 project 인 프로세스
+ * - 부모(에디터)가 먼저 끝나 고아가 된 자식(패키지가 띄운 relay, 임포트 워커)도 잡는다
+ * - 명령줄 아무 데나 경로가 들어간 셸(사용자, AI 의 명령)은 잡지 않는다
+ */
+export function processGroup(root: number | undefined, project: string): number[] {
+  const r = spawnSync('ps', ['-A', '-o', 'pid=,ppid=,command='], { encoding: 'utf8' })
+  const children = new Map<number, number[]>()
+  const group = new Set<number>()
+  for (const line of r.stdout.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/)
+    if (!m) continue
+    const [pid, ppid] = [Number(m[1]), Number(m[2])]
+    children.set(ppid, [...children.get(ppid) ?? [], pid])
+    const cmd = m[3]
+    if (cmd.startsWith(`${project}/`) || cmd.includes(`-projectPath ${project} `) || cmd.endsWith(`-projectPath ${project}`)) group.add(pid)
+  }
+  const queue = root ? [root, ...group] : [...group]
+  for (let i = 0; i < queue.length; i++) {
+    group.add(queue[i])
+    queue.push(...(children.get(queue[i]) ?? []).filter(c => !group.has(c)))
+  }
+  return [...group]
 }
