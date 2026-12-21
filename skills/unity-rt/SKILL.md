@@ -11,11 +11,12 @@ description: Unity 6 프로젝트를 원본과 사용자 에디터를 건드리�
 - 원본 프로젝트 파일과 사용자가 연 Unity 에디터는 건드리지 않는다
 - 사본은 제품 이름에 ` (rt)` 를 붙여 PlayerPrefs, persistentDataPath 를 원본과 분리한다. 그래서 사본 Play 는 처음 설치한 상태(로그인 정보, 저장 파일 없음)로 시작한다
 - 게임 화면은 웹 뷰어(localhost)로 사용자와 같이 본다
-- 런타임 조작은 공식 Unity CLI(`unity command`)로 한다
+- 런타임 조작은 공식 Unity CLI(`unity command`)를 `rt unity` 로 감싸 실행한다
+- 슬롯은 자동으로 켜지고 꺼진다. `rt` 명령이 슬롯을 쓰려는 순간 꺼져 있으면 켜고, 이 세션(과 함께 쓴 다른 세션)이 모두 끝나거나 20분 동안 쓰지 않으면 끈다. 끄고 켜는 것을 사용자에게 맡기지 않는다
 
 ## 꼭 지킬 것
 
-1. 모든 `unity command` 에 `--project-path <사본 경로>` 를 붙인다. 빠뜨리면 사용자 에디터에 붙는다
+1. `unity` 를 직접 부르지 않고 `$RT unity <슬롯> ...` 으로 실행한다. rt 가 사본 경로를 붙이고 사용 시각을 기록한다. 직접 부르면 사용자 에디터에 붙을 수 있고, 사용으로 기록되지 않아 슬롯이 꺼질 수 있다
 2. `capture game_view` 는 `--source camera` 만 쓴다. `screen` 은 batchmode 에서도 Game 창을 사용자 화면에 띄운다
 3. 원본 프로젝트 파일은 사용자가 고치라고 한 것만 고친다. 실험, 임시 코드는 슬롯이나 eval 에서 한다
 4. `rt` 가 실패하면 출력된 오류를 그대로 사용자에게 알린다. 포트 충돌 오류는 사용자 에디터를 지키려고 멈춘 것이므로 우회하지 않는다
@@ -32,12 +33,16 @@ RT="node <이 SKILL.md 폴더>/../../bin/rt.ts"
 
 | 명령 | 하는 일 |
 |---|---|
-| `$RT up <프로젝트 경로> [--name <슬롯>]` | 사본 생성(처음만), 슬롯 에디터 실행, 에이전트 주입, 뷰어 실행. 출력에 뷰어 URL 과 사본 경로 |
+| `$RT up <프로젝트 경로> [--name <슬롯>]` | 처음 한 번: 사본 생성, 슬롯 켜기. 출력에 뷰어 URL 과 사본 경로 |
+| `$RT unity <슬롯> <command 인자...>` | 슬롯 에디터에 `unity command` 실행. `--project-path` 는 붙이지 않는다 |
+| `$RT api <슬롯> play\|stop\|pause\|resume\|step\|state` | 게임 조작, 상태 조회 |
 | `$RT sync <슬롯>` | 원본 변경을 사본에 반영, 컴파일 완료까지 대기. 컴파일 오류면 오류 목록과 함께 실패. Play 중이면 거부 |
-| `$RT status <슬롯>` | 에디터, 에이전트, 뷰어 상태와 경로 (JSON) |
-| `$RT down <슬롯> [--rm]` | 슬롯 에디터와 뷰어 종료. `--rm` 은 사본까지 삭제 |
+| `$RT status <슬롯>` | 에디터, 에이전트, 뷰어, 소유 세션, 유휴 시간 (JSON) |
+| `$RT down <슬롯> [--rm]` | 바로 끄기. 보통은 필요 없다. `--rm` 은 사본까지 삭제 (사용자가 원할 때만) |
 
-슬롯 이름 기본값은 프로젝트 폴더 이름. `up` 이 "이미 실행 중" 을 알리면 다른 세션이 같은 슬롯을 쓰고 있을 수 있다. 사용자에게 알리고, 따로 써야 하면 `--name` 으로 다른 슬롯을 만든다. 첫 `up` 은 프로젝트 크기에 따라 수십 초에서 수 분 걸리므로 시간 제한을 넉넉히 둔다.
+`up` 다음부터는 `unity`, `api`, `sync` 가 꺼진 슬롯을 알아서 켠다. 켜는 동안(작은 프로젝트 10초 안팎, 큰 프로젝트 1분 안팎) 진행 메시지가 stderr 로 나오고, stdout 은 명령 응답만 나온다. 첫 `up` 은 프로젝트 크기에 따라 수십 초에서 수 분 걸리므로 시간 제한을 넉넉히 둔다.
+
+슬롯 이름 기본값은 프로젝트 폴더 이름. `up` 이 "다른 세션도 쓰는 중" 을 알리면 사용자에게 알리고, 따로 써야 하면 `--name` 으로 다른 슬롯을 만든다.
 
 ## 흐름
 
@@ -47,26 +52,26 @@ RT="node <이 SKILL.md 폴더>/../../bin/rt.ts"
 $RT up /path/to/Project
 ```
 
-출력의 `뷰어:` URL 을 사용자에게 보여 준다. Claude 데스크톱 앱이면 브라우저 패널에 연다. 이후 `P=<사본 경로>`, `V=<뷰어 URL>` 로 쓴다.
+출력의 `뷰어:` URL 을 사용자에게 보여 준다. Claude 데스크톱 앱이면 브라우저 패널에 연다. 이후 `S=<슬롯 이름>` 으로 쓴다.
 
-### 2. 게임 조작 (뷰어 API)
+### 2. 게임 조작
 
-| 요청 | 하는 일 |
+| 명령 | 하는 일 |
 |---|---|
-| `curl -s -X POST $V/api/play` | Play 시작. 열린 씬이 없으면 Build Settings 첫 씬을 연다 |
-| `curl -s -X POST $V/api/stop` | Play 정지 |
-| `curl -s -X POST $V/api/pause` | 일시정지 |
-| `curl -s -X POST $V/api/resume` | 재개 |
-| `curl -s -X POST $V/api/step` | 일시정지 상태에서 1프레임 진행 |
-| `curl -s $V/api/state` | `isPlaying`, `isPaused`, `frame`, `scene` |
+| `$RT api $S play` | Play 시작. 열린 씬이 없으면 Build Settings 첫 씬을 연다 |
+| `$RT api $S stop` | Play 정지 |
+| `$RT api $S pause` | 일시정지 |
+| `$RT api $S resume` | 재개 |
+| `$RT api $S step` | 일시정지 상태에서 1프레임 진행 |
+| `$RT api $S state` | `isPlaying`, `isPaused`, `frame`, `scene` |
 
-특정 씬에서 시작하려면 Play 전에 `unity --no-banner command --project-path "$P" scene open --path Assets/Scenes/Foo.unity` 로 연다.
+특정 씬에서 시작하려면 Play 전에 `$RT unity $S scene open --path Assets/Scenes/Foo.unity` 로 연다.
 
 사용자도 뷰어에서 같은 버튼을 누른다. 조작 전에 `state` 를 읽어 사용자가 이미 멈췄는지 확인한다.
 
 ### 3. 관찰
 
-공통 앞부분: `unity --no-banner command --project-path "$P" --result-only --format json`
+공통 앞부분: `$RT unity $S --result-only --format json`
 
 | 목적 | 명령 (공통 앞부분 뒤) |
 |---|---|
@@ -78,7 +83,7 @@ $RT up /path/to/Project
 
 `job wait`:
 - 인스턴스 멤버는 `"find-type":"<타입>"` 을 더한다. **공개 필드, 프로퍼티만 읽는다** (비공개는 오류)
-- 오래 기다릴 때는 `--async true` 로 걸고 `job wait_status --wait-id <id>` 로 확인, `job wait_cancel` 로 해제
+- 오래 기다릴 때는 `--async true` 로 걸고 (공통 앞부분의 `--result-only --format json` 필수) `job wait_status --wait-id <id>` 로 확인, `job wait_cancel` 로 해제
 - `op`: `equals`, `notEquals`, `greaterThan`, `lessThan`, `contains`, `changed`
 - `--on-met` 에 `"capture":{"source":"camera","output-path":"/abs/x.png"}` 를 더하면 조건이 맞은 프레임을 저장한다
 
@@ -100,10 +105,12 @@ return "armed";
 
 eval 로 등록한 콜백, 만든 오브젝트는 Play 시작, 정지, 컴파일(도메인 리로드) 때 사라진다. Play 시작 뒤에 건다.
 
+eval 콜백으로 건 정지 조건은 사용으로 기록되지 않는다. 20분 넘게 기다릴 수 있으면 `job wait --async true` 를 쓴다 (대기 중인 비동기 job wait 는 사용 중으로 본다).
+
 ### 4. 코드 고치고 다시 확인
 
 1. 원본 프로젝트의 코드를 고친다 (사용자가 요청한 수정)
-2. Play 중이면 `curl -s -X POST $V/api/stop`
+2. Play 중이면 `$RT api $S stop`
 3. `$RT sync <슬롯>`
 4. Play 해서 다시 확인
 
@@ -111,10 +118,11 @@ eval 로 등록한 콜백, 만든 오브젝트는 Play 시작, 정지, 컴파일
 
 ### 5. 끝내기
 
-`$RT down <슬롯>`. 사본은 남아 다음 `up` 이 빠르다. 사용자가 원하면 `--rm`.
+따로 끄지 않는다. 이 세션이 끝나거나 20분 동안 쓰지 않으면 슬롯이 꺼지고, 사본은 남아 다음에 빨리 켜진다. 사용자가 바로 끄라고 하면 `$RT down $S`, 사본까지 지우라고 하면 `--rm`.
 
 ## 사용자와 함께
 
 - 무엇을 할지(어느 씬, 어떤 조건에서 멈출지) 한 줄로 먼저 말하고 실행한다
+- 뷰어를 보고 있거나 뷰어 버튼을 누르는 것도 사용으로 기록된다. 뷰어 탭을 닫고 20분이 지나면 슬롯이 꺼지고, 다음 명령 때 다시 켜진다
 - 멈춘 뒤에는 무엇을 봤는지 프레임 번호와 함께 알린다. 사용자가 뷰어에서 직접 보며 1프레임씩 넘길 수 있다
 - 뷰어 화면은 메인 카메라 렌더다. Screen Space Overlay UI 는 뷰어에 안 나온다. UI 는 `capture game_view --source camera` (URP, HDRP 에서 overlay 포함) 로 확인한다

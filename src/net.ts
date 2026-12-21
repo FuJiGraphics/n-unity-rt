@@ -65,3 +65,43 @@ export function processGroup(root: number | undefined, project: string): number[
   }
   return [...group]
 }
+
+// pid 는 재사용되므로 시작 시각까지 같아야 같은 프로세스로 본다
+export type ProcessId = { pid: number, started: string }
+
+function processInfo(pid: number): { ppid: number, started: string, exe: string } | undefined {
+  const r = spawnSync('ps', ['-p', String(pid), '-o', 'ppid=,lstart=,comm='], { encoding: 'utf8' })
+  // lstart 는 "Mon Dec 21 10:19:48 2026" 처럼 공백 4개를 포함한 고정 형식
+  const m = r.stdout.match(/^\s*(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/m)
+  return m ? { ppid: Number(m[1]), started: m[2], exe: m[3].trim() } : undefined
+}
+
+export function isSameProcess(p: ProcessId): boolean {
+  return processInfo(p.pid)?.started === p.started
+}
+
+// AI 세션 프로세스의 실행 파일 이름. 데스크톱 앱도 세션마다 이 이름의 프로세스를 띄운다
+const SESSION_EXECUTABLES = new Set(['claude', 'codex'])
+
+/**
+ * [이 명령을 실행한 AI 세션 프로세스]
+ * - 부모를 따라 올라가며 실행 파일 이름이 claude, codex 인 첫 프로세스를 찾는다
+ * - 반환값: 세션 밖(사용자 터미널 등)에서 실행했으면 undefined
+ */
+export function findSessionProcess(): (ProcessId & { name: string }) | undefined {
+  let pid = process.ppid
+  for (let depth = 0; depth < 20 && pid > 1; depth++) {
+    const info = processInfo(pid)
+    if (!info) return undefined
+    const name = info.exe.slice(info.exe.lastIndexOf('/') + 1)
+    if (SESSION_EXECUTABLES.has(name)) return { pid, started: info.started, name }
+    pid = info.ppid
+  }
+  return undefined
+}
+
+export function currentProcess(): ProcessId {
+  const info = processInfo(process.pid)
+  if (!info) throw new Error(`자기 프로세스(${process.pid}) 정보를 읽지 못함`)
+  return { pid: process.pid, started: info.started }
+}

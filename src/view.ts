@@ -7,7 +7,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { agentState, injectAgent } from './agent.ts'
 import { freePort } from './net.ts'
-import { isAlive, loadSlot, saveSlot, type Slot, slotDir, verifySlotPorts, viewerMarker } from './slot.ts'
+import { markUsed, stopReason } from './life.ts'
+import { isAlive, loadSlot, saveSlot, type Slot, slotDir, stopSlot, tryLockSlot, verifySlotPorts, viewerMarker } from './slot.ts'
 import { unity } from './unity.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -43,11 +44,35 @@ export async function spawnViewer(slot: Slot): Promise<string> {
 export function serveViewer(slotName: string, port: number): void {
   let reinjecting = false
   let ticks = 0
+  let ticking = false
+  // 이 뷰어로 화면을 보는 연결 수. 브라우저가 끊으면 res close 로 바로 줄어든다
+  let watchers = 0
 
-  // 에이전트 감시: 응답이 없고 에디터가 ready 면 다시 주입
+  // 2초마다: 슬롯을 끌지 판단 (src/life.ts), 에이전트가 내려갔으면 다시 주입
   const watch = async () => {
+    if (reinjecting || ticking) return
+    ticking = true
+    try { await tick() } catch (e) {
+      // 슬롯이 삭제됐으면(down --rm) 뷰어도 끝낸다
+      console.log(`[rt] 감시 오류: ${(e as Error).message}`)
+      if ((e as Error).message.startsWith('슬롯 없음')) process.exit(0)
+    } finally { ticking = false }
+  }
+  const tick = async () => {
     const slot = loadSlot(slotName)
-    if (reinjecting || !isAlive(slot.editorPid, slot.project)) return
+    if (stopReason(slot, watchers)) {
+      // rt 명령이 잠금을 잡고 있으면 다음 주기에. 잠금 안에서 다시 판단해 그사이 들어온 사용을 놓치지 않는다
+      const unlock = tryLockSlot(slotName)
+      if (!unlock) return
+      const reason = stopReason(loadSlot(slotName), watchers)
+      if (reason) {
+        console.log(`[rt] ${reason}: 슬롯 종료`)
+        stopSlot(slotName, false)
+      }
+      unlock()
+      if (reason) process.exit(0)
+      return
+    }
     // 10초마다 포트 충돌 검사. 컴파일, Play 뒤에 패키지가 프로세스를 다시 띄울 수 있다
     if (++ticks % 5 === 0) {
       try { verifySlotPorts(slot) } catch (e) { console.log(`[rt] ${(e as Error).message}`); return }
@@ -74,6 +99,12 @@ export function serveViewer(slotName: string, port: number): void {
       return
     }
     if (url.startsWith('/api/')) {
+      // 사용자가 뷰어에서 누른 조작은 사용으로 본다. 화면 갱신용 상태 조회와 스트림은 제외 (시청자 수는 따로 본다)
+      if (req.method === 'POST') markUsed(slotName)
+      if (url.startsWith('/api/stream')) {
+        watchers++
+        res.on('close', () => { watchers--; markUsed(slotName) })
+      }
       const slot = loadSlot(slotName)
       if (!slot.agentPort) { res.writeHead(503); res.end('{"error":"agent not injected"}'); return }
       const upstream = request({

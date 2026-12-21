@@ -26,6 +26,10 @@ export type Slot = {
   viewerPort?: number
 }
 
+// 슬롯 폴더 안의 수명 관리 파일 (src/life.ts). 슬롯을 끄면 owners, waits 는 비운다
+export const LIFE_DIRS = { owners: 'owners', busy: 'busy', waits: 'waits' }
+export const USED_FILE = 'used'
+
 export function slotDir(name: string): string {
   return join(SLOTS, name)
 }
@@ -41,12 +45,12 @@ export function saveSlot(slot: Slot): void {
 }
 
 /**
- * [슬롯 잠금]
- * - 같은 슬롯에 up, sync, down, inject 가 동시에 돌지 않게 한다 (여러 AI 세션이 같은 슬롯을 쓰는 경우)
+ * [슬롯 잠금 시도]
+ * - 같은 슬롯에 rt 명령과 뷰어의 자동 종료가 동시에 돌지 않게 한다 (여러 AI 세션이 같은 슬롯을 쓰는 경우)
  * - 잠금 파일에 pid 를 쓴다. 그 pid 가 살아 있는 rt 가 아니면 남은 잠금으로 보고 가져온다
- * - 반환값: 잠금 해제 함수
+ * - 반환값: 잠금 해제 함수. 다른 rt 가 잡고 있으면 undefined
  */
-export function lockSlot(name: string): () => void {
+export function tryLockSlot(name: string): (() => void) | undefined {
   const dir = slotDir(name)
   mkdirSync(dir, { recursive: true })
   const file = join(dir, 'rt.lock')
@@ -56,12 +60,28 @@ export function lockSlot(name: string): () => void {
       return () => rmSync(file, { force: true })
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
-      const owner = Number(readFileSync(file, 'utf8'))
-      if (isAlive(owner, 'rt.ts')) throw new Error(`슬롯 ${name} 을 다른 rt 가 사용 중 (pid ${owner}). 끝난 뒤 다시 실행`)
+      if (isAlive(Number(readFileSync(file, 'utf8')), 'rt.ts')) return undefined
       rmSync(file, { force: true })
     }
   }
-  throw new Error(`슬롯 ${name} 잠금 실패`)
+  return undefined
+}
+
+/**
+ * [슬롯 잠금 대기]
+ * - 다른 rt 가 잡고 있으면 풀릴 때까지 기다린다 (첫 에디터 실행은 수 분 걸릴 수 있다)
+ * - 반환값: 잠금 해제 함수
+ */
+export async function lockSlot(name: string, log: (s: string) => void = console.error): Promise<() => void> {
+  const deadline = Date.now() + 15 * 60_000
+  let told = false
+  while (Date.now() < deadline) {
+    const unlock = tryLockSlot(name)
+    if (unlock) return unlock
+    if (!told) { log(`[rt] 슬롯 ${name} 을 다른 rt 가 쓰는 중. 끝날 때까지 대기`); told = true }
+    await new Promise(r => setTimeout(r, 500))
+  }
+  throw new Error(`슬롯 ${name} 잠금 대기 시간 초과 (15분)`)
 }
 
 /**
@@ -346,12 +366,15 @@ export function syncSlot(slot: Slot): string[] {
  */
 export function stopSlot(name: string, remove: boolean): void {
   const slot = loadSlot(name)
-  if (isAlive(slot.viewerPid, viewerMarker(name))) process.kill(slot.viewerPid!, 'SIGTERM')
   // 에디터만 끄면 패키지가 띄운 자식(relay 등)이 고아로 남아 포트를 계속 잡는다 (실측: 180초)
   killGroup(processGroup(slot.editorPid, slot.project))
+  const viewer = isAlive(slot.viewerPid, viewerMarker(name)) ? slot.viewerPid : undefined
   slot.editorPid = undefined
   slot.agentPort = undefined
   slot.viewerPid = undefined
+  for (const d of [LIFE_DIRS.owners, LIFE_DIRS.waits]) rmSync(join(slotDir(name), d), { recursive: true, force: true })
   if (remove) rmSync(slotDir(name), { recursive: true, force: true })
   else saveSlot(slot)
+  // 뷰어가 이 함수를 부른 경우 뷰어는 잠금을 푼 뒤 스스로 끝난다
+  if (viewer && viewer !== process.pid) process.kill(viewer, 'SIGTERM')
 }

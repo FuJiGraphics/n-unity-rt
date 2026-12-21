@@ -46,6 +46,10 @@ namespace UnityRt
         static string _lastError;
         static int _targetFrameRate = 60;
 
+        // 뷰어 heartbeat: 뷰어는 2초마다 /state 를 부른다. 이 시간 동안 아무 요청도 없으면 뷰어가 죽은 것으로 보고 에디터를 끈다
+        const double HeartbeatTimeoutMs = 60000;
+        static long _lastRequestTicks;
+
         /// <summary>
         /// [에이전트 시작]
         /// - 같은 포트로 이미 돌고 있으면 그대로 두고 상태만 반환
@@ -58,6 +62,7 @@ namespace UnityRt
             Stop();
 
             _port = port;
+            Interlocked.Exchange(ref _lastRequestTicks, Clock.Elapsed.Ticks);
             _listener = new HttpListener();
             _listener.Prefixes.Add("http://127.0.0.1:" + port + "/");
             _listener.Start();
@@ -105,6 +110,7 @@ namespace UnityRt
                 try { a(); } catch (Exception e) { _lastError = e.Message; }
             }
             double now = Clock.Elapsed.TotalMilliseconds;
+            if (HeartbeatLost(now)) return;
             // 다른 경로(Unity 내부)로 Game 창이 생겨도 0.5초 안에 닫는다
             if (now - _lastWindowCheckMs > 500)
             {
@@ -121,6 +127,24 @@ namespace UnityRt
             if (Volatile.Read(ref _readbackInFlight) > 1) return;
             _lastCaptureMs = now;
             Capture(gameFrame);
+        }
+
+        /// <summary>
+        /// [뷰어 heartbeat 끊김 처리]
+        /// - batchmode 슬롯 에디터에서 뷰어 요청이 HeartbeatTimeoutMs 동안 없으면 에디터를 끈다 (뷰어가 비정상 종료돼 혼자 남은 경우)
+        /// - 요청 시각은 HTTP 스레드가 기록하므로 메인 스레드가 오래 막혀도 오판하지 않는다
+        /// - GUI 에디터에 주입된 경우 사용자의 에디터이므로 끄지 않는다
+        /// - 반환값: 에디터를 끄기 시작했으면 true
+        /// </summary>
+        static bool HeartbeatLost(double nowMs)
+        {
+            if (!Application.isBatchMode) return false;
+            double last = TimeSpan.FromTicks(Interlocked.Read(ref _lastRequestTicks)).TotalMilliseconds;
+            if (nowMs - last < HeartbeatTimeoutMs) return false;
+            UnityEngine.Debug.Log("[unity-rt] 뷰어 heartbeat 가 " + (int)((nowMs - last) / 1000) + "초 동안 없어 슬롯 에디터를 종료함");
+            Stop();
+            EditorApplication.Exit(0);
+            return true;
         }
 
         static readonly Type GameViewType = typeof(EditorWindow).Assembly.GetType("UnityEditor.GameView");
@@ -261,6 +285,7 @@ namespace UnityRt
                 HttpListenerContext ctx;
                 try { ctx = listener.GetContext(); }
                 catch (Exception) { return; }
+                Interlocked.Exchange(ref _lastRequestTicks, Clock.Elapsed.Ticks);
                 ThreadPool.QueueUserWorkItem(_ => Handle(ctx));
             }
         }
