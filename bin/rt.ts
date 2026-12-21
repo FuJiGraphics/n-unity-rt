@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process'
 import { basename, resolve } from 'node:path'
 import { agentState, injectAgent } from '../src/agent.ts'
-import { ensureSlot, IDLE_MS, lastUsed, liveOwners, markBusy, markUsed, recordAsyncWait } from '../src/life.ts'
+import { ensureSlot, IDLE_MS, lastUsed, liveOwners, markBusy, markUsed, recordAsyncWait, warnIfNoViewer } from '../src/life.ts'
 import { freePort } from '../src/net.ts'
 import { createSlot, isAlive, loadSlot, lockSlot, type Slot, stopSlot, syncSlot, verifySlotPorts, viewerMarker } from '../src/slot.ts'
 import { unity } from '../src/unity.ts'
@@ -91,6 +91,7 @@ async function run(): Promise<void> {
       const slot = await ensureSlot(name, out)
       out(`[rt] 뷰어: http://127.0.0.1:${slot.viewerPort}/`)
       out(`[rt] 사본 경로: ${slot.project}`)
+      await warnIfNoViewer(slot, out)
       break
     }
     case 'unity': {
@@ -104,6 +105,7 @@ async function run(): Promise<void> {
       if (asyncWait && !(args.includes('--result-only') && args.join(' ').includes('--format json')))
         throw new Error('비동기 job wait 는 --result-only --format json 을 붙여 실행 (rt 가 waitId 를 읽어야 함)')
       const slot = await ensureSlot(name, err)
+      await warnIfNoViewer(slot, err)
       const done = markBusy(name)
       let r
       try {
@@ -123,6 +125,7 @@ async function run(): Promise<void> {
       const method = API_ACTIONS[action]
       if (!name || !method) throw new Error(USAGE)
       const slot = await ensureSlot(name, err)
+      await warnIfNoViewer(slot, err)
       markUsed(name)
       const r = await fetch(`http://127.0.0.1:${slot.agentPort}/${action}`, { method, signal: AbortSignal.timeout(30_000) })
       out(await r.text())
@@ -131,7 +134,7 @@ async function run(): Promise<void> {
     }
     case 'sync': {
       if (!positional[0]) throw new Error(USAGE)
-      await ensureSlot(positional[0], out)
+      await warnIfNoViewer(await ensureSlot(positional[0], out), out)
       const unlock = await lockSlot(positional[0])
       const done = markBusy(positional[0])
       try { await syncCommand(loadSlot(positional[0])) } finally {

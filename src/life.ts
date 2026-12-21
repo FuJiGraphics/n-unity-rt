@@ -152,6 +152,20 @@ export async function ensureSlot(name: string, log: (s: string) => void): Promis
 }
 
 /**
+ * [뷰어를 보는 사람이 없으면 알림]
+ * - 뷰어는 사용자와 같이 화면을 보는 필수 단계다. AI 가 열기를 빠뜨리면 rt 명령마다 출력에 남겨 바로 열게 한다
+ * - 뷰어 페이지가 열려 있으면 화면 스트림 연결이 1개 이상이다
+ */
+export async function warnIfNoViewer(slot: Slot, log: (s: string) => void): Promise<void> {
+  const url = `http://127.0.0.1:${slot.viewerPort}/`
+  const r = await fetch(`${url}rt/viewers`, { signal: AbortSignal.timeout(2000) })
+  // 이 기능 전 버전 rt 가 띄운 뷰어가 아직 돌고 있으면 확인 주소가 없다 (404)
+  if (!r.ok) { log(`[rt] 뷰어 열림 여부를 확인하지 못함 (HTTP ${r.status}, 이전 버전 뷰어). 열려 있지 않으면 브라우저 패널에 연다: ${url}`); return }
+  if ((await r.json() as { watchers: number }).watchers > 0) return
+  log(`[rt] 뷰어가 열려 있지 않음 (필수). Claude 데스크톱 앱이면 지금 브라우저 패널에 연다: mcp__Claude_Browser__preview_start url=${url} . 브라우저 패널이 없는 앱이면 이 URL 을 사용자에게 전한다`)
+}
+
+/**
  * [슬롯을 꺼야 하는 이유]
  * - 사용 중 신호(실행 중인 rt 명령, 뷰어 시청자, 대기 중인 비동기 job wait)가 있으면 사용 시각을 갱신한다
  * - watchers: 뷰어 서버가 세는 화면 스트림 연결 수. 에이전트의 시청자 수는 쓰지 않는다

@@ -98,6 +98,12 @@ export function serveViewer(slotName: string, port: number): void {
       res.end(readFileSync(VIEWER).toString().replaceAll('__SLOT__', slotName))
       return
     }
+    // rt 가 뷰어를 보는 사람이 있는지 묻는다 (src/life.ts warnIfNoViewer)
+    if (url === '/rt/viewers') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ watchers }))
+      return
+    }
     if (url.startsWith('/api/')) {
       // 사용자가 뷰어에서 누른 조작은 사용으로 본다. 화면 갱신용 상태 조회와 스트림은 제외 (시청자 수는 따로 본다)
       if (req.method === 'POST') markUsed(slotName)
