@@ -3,113 +3,321 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>unity-rt - __SLOT__</title>
+<title>unity-rt</title>
 <style>
-  :root { color-scheme: dark; --bg:#0E1014; --panel:#13161B; --line:#23262D; --text:#E6E8EB; --sub:#9AA1AC; --blue:#5B9BFF; --orange:#F08A3C; --red:#E5484D; }
+  :root {
+    color-scheme: light dark;
+    --bg:#FFFFFF; --stage:#ECEEF1; --text:#1B1E23; --sub:#5A626E; --line:#DDE1E6; --btn:#F3F5F7;
+    --accent:#1B66D6; --on-accent:#FFFFFF; --run:#14783F; --hold:#9A5200; --bad:#B9262C;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#16181C; --stage:#0B0C0E; --text:#ECEEF1; --sub:#A3AAB5; --line:#2D3138; --btn:#23262C;
+      --accent:#6BA5FF; --on-accent:#0B1730; --run:#5CCB8A; --hold:#F2A65A; --bad:#FF8A8F;
+    }
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.5 -apple-system, "Noto Sans KR", sans-serif; }
-  .mono { font-family: ui-monospace, "JetBrains Mono", monospace; }
-  header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
-  header .name { font-weight: 700; }
-  header .sub { color: var(--sub); font-size: 11px; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: #1A1D23; font-size: 12px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--sub); }
-  main { padding: 12px; display: flex; flex-direction: column; gap: 10px; max-width: 1280px; margin: 0 auto; }
-  .view { position: relative; border-radius: 10px; overflow: hidden; background: #1B2330; border: 1px solid var(--line); aspect-ratio: 16 / 9; }
-  .view img { width: 100%; height: 100%; object-fit: contain; display: block; }
-  .view .badges { position: absolute; right: 10px; top: 10px; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
-  .badge { padding: 4px 9px; border-radius: 6px; background: rgba(14,16,20,.85); font-size: 12px; }
-  .view .empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--sub); }
-  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border-radius: 10px; background: var(--panel); border: 1px solid var(--line); }
-  .bar .label { color: var(--sub); font-size: 12px; margin-right: 4px; }
-  button { height: 36px; padding: 0 14px; border-radius: 8px; border: 1px solid #3A3F49; background: #1A1D23; color: var(--text); font: inherit; cursor: pointer; }
-  button.primary { background: var(--blue); border-color: var(--blue); color: #0B1730; font-weight: 700; }
-  button:disabled { opacity: .4; cursor: default; }
-  .log { color: var(--sub); font-size: 12px; min-height: 18px; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; word-break: keep-all; overflow-wrap: anywhere; }
+  [hidden] { display: none !important; }
+
+  /* 위에서부터 게임 화면, 상태와 버튼, 최근 작업. 화면이 남는 높이를 먼저 가져가고 넘치면 화면만 줄어든다 */
+  main { height: 100dvh; display: flex; flex-direction: column; }
+  #stage { flex: 0 1 auto; min-height: 0; width: 100%; aspect-ratio: var(--ratio, 16 / 9); background: var(--stage); display: flex; }
+  #stage img { width: 100%; height: 100%; min-height: 0; object-fit: contain; display: block; transition: opacity .2s; }
+  main[data-image=dim] #stage img { opacity: .4; }
+
+  #panel { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 12px 16px; }
+  #status { flex: 1 1 150px; min-width: 0; display: grid; grid-template-columns: 22px 1fr; column-gap: 10px; align-items: start; }
+  #icon { width: 22px; height: 22px; color: var(--sub); }
+  #icon svg { display: block; width: 22px; height: 22px; }
+  [data-tone=run] #icon { color: var(--run); } [data-tone=hold] #icon { color: var(--hold); } [data-tone=bad] #icon { color: var(--bad); } [data-tone=wait] #icon { color: var(--accent); }
+  h1 { margin: 0; min-width: 0; font-size: 16px; line-height: 22px; font-weight: 650; display: flex; gap: .35em; white-space: nowrap; }
+  #project { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  #detail { grid-column: 2; margin: 2px 0 0; color: var(--sub); font-size: 13px; }
+  #more { grid-column: 2; margin: 8px 0 0; font-size: 13px; }
+  #more summary { color: var(--accent); cursor: pointer; }
+  #more pre { margin: 6px 0 0; padding: 8px 10px; max-height: 30dvh; overflow: auto; border-radius: 6px; background: var(--stage); font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; text-align: left; }
+
+  /* 칸 3개 고정. 다음 프레임이 없을 때는 첫 버튼이 두 칸을 쓴다. 일시정지와 계속, 정지의 자리가 바뀌지 않는다 */
+  #controls { flex: none; display: grid; grid-template-columns: 72px 96px 60px; gap: 8px; }
+  #controls[aria-busy=true] { opacity: .5; }
+  #controls[data-count="1"] { grid-template-columns: 96px; }
+  #controls[data-count="2"] #toggle { grid-column: span 2; }
+  button { height: 40px; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--btn); color: var(--text); font: inherit; font-weight: 550; white-space: nowrap; cursor: pointer; }
+  button:hover { border-color: var(--sub); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* 최근 작업: 남는 높이만큼만 보인다. 넘치는 줄은 옆 열로 밀려나 잘리므로 반쯤 잘린 줄이 없다 */
+  #recent { flex: 1 0 34px; min-height: 0; margin: 0; padding: 0; list-style: none; display: flex; flex-flow: column wrap; overflow: hidden; border-top: 1px solid var(--line); font-size: 13px; color: var(--sub); }
+  #recent li { width: 100%; height: 33px; padding: 0 16px; display: flex; gap: 10px; align-items: center; }
+  #recent li:first-child { color: var(--text); }
+  #recent .what { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #recent .when { flex: none; color: var(--sub); font-variant-numeric: tabular-nums; }
+
+  /* 보여줄 화면이 없을 때: 상태 문구가 화면 자리를 차지한다 */
+  main[data-image=none] #stage { display: none; }
+  main[data-image=none] #panel { flex: 1 1 auto; min-height: 0; overflow: auto; flex-direction: column; justify-content: center; text-align: center; gap: 18px; padding: 24px; }
+  main[data-image=none] #status { flex: none; max-width: 420px; grid-template-columns: 1fr; justify-items: center; row-gap: 6px; }
+  main[data-image=none] #icon, main[data-image=none] #icon svg { width: 32px; height: 32px; }
+  main[data-image=none] h1 { font-size: 19px; line-height: 27px; }
+  main[data-image=none] #detail, main[data-image=none] #more { grid-column: 1; font-size: 14px; }
+  main[data-image=none] #recent { flex: none; height: 34px; }
+
+  main[data-image=none] h1 { max-width: 100%; justify-content: center; }
+  @media (max-width: 479px) {
+    main:not([data-image=none]) #controls { flex: 1 1 100%; grid-template-columns: 1fr 1fr 1fr; }
+    main:not([data-image=none]) #controls[data-count="1"] { grid-template-columns: 1fr; }
+  }
+  .spin { transform-origin: 12px 12px; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spin { animation-duration: 6s; } #stage img { transition: none; } }
 </style>
 </head>
 <body>
-<header>
-  <span class="name">unity-rt</span>
-  <span class="sub mono">슬롯 __SLOT__</span>
-  <span style="flex:1"></span>
-  <span class="pill" id="game-pill"><span class="dot" id="game-dot"></span><span id="game-text">연결 중</span></span>
-</header>
-<main>
-  <section class="view" aria-label="게임 화면">
-    <img id="stream" alt="슬롯 에디터의 카메라 화면">
-    <div class="empty" id="empty">화면 없음 - 에이전트 연결을 기다리는 중</div>
-    <div class="badges">
-      <div class="badge"><b id="mode">-</b></div>
-      <div class="badge mono" id="frame">f -</div>
-      <div class="badge" id="source">슬롯 에디터 카메라 - 1280x720</div>
+<main data-image="none" data-tone="wait">
+  <div id="stage"><img id="stream" alt="실행 중인 게임 화면"></div>
+  <section id="panel" aria-label="게임 상태와 조작">
+    <div id="status">
+      <div id="icon" aria-hidden="true"></div>
+      <h1 aria-live="polite" aria-atomic="true"><span id="project"></span><span id="title">연결 중</span></h1>
+      <p id="detail"></p>
+      <details id="more" hidden><summary>오류 내용</summary><pre id="error"></pre></details>
+    </div>
+    <div id="controls">
+      <button id="toggle" class="primary"></button>
+      <button id="step" title="오른쪽 화살표 키" aria-keyshortcuts="ArrowRight">다음 프레임</button>
+      <button id="stop">정지</button>
     </div>
   </section>
-  <section class="bar" aria-label="게임 조작">
-    <span class="label">Play</span>
-    <button id="play">Play 시작</button>
-    <button id="stop">Play 정지</button>
-    <span style="width:12px"></span>
-    <span class="label">게임 조작</span>
-    <button id="pause" class="primary">게임 일시정지</button>
-    <button id="step">1프레임 진행</button>
-  </section>
-  <div class="log" id="log"></div>
+  <ol id="recent" aria-label="최근 작업"></ol>
 </main>
 <script>
-  const $ = id => document.getElementById(id)
-  const post = async path => {
-    const r = await fetch('/api' + path, { method: 'POST' })
-    const j = await r.json().catch(() => ({}))
-    if (!r.ok || j.ok === false) $('log').textContent = `${path} 실패: ${j.error ?? r.status}`
-    refresh()
-  }
-  let state = null
-  let streamOn = false
+const $ = id => document.getElementById(id)
+const svg = body => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`
+const ICONS = {
+  run: svg('<path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/>'),
+  hold: svg('<path d="M8.5 6v12M15.5 6v12" stroke-width="3.6"/>'),
+  wait: svg('<circle cx="12" cy="12" r="8.5" opacity=".25"/><path class="spin" d="M12 3.5a8.5 8.5 0 0 1 8.5 8.5"/>'),
+  ready: svg('<circle cx="12" cy="12" r="9"/><path d="M10.2 8.6v6.8l5.3-3.4z" fill="currentColor" stroke-width="1"/>'),
+  off: svg('<path d="M12 4v7M7 6.8a7.5 7.5 0 1 0 10 0"/>'),
+  bad: svg('<path d="M12 4 21 19.5H3z"/><path d="M12 10v4M12 16.8v.1"/>'),
+}
 
-  function startStream() {
-    // 연결이 끊기면 다시 붙인다 (도메인 리로드로 에이전트가 재시작되는 경우)
-    $('stream').src = '/api/stream?t=' + Date.now()
-    streamOn = true
-  }
-  $('stream').onload = () => { $('empty').style.display = 'none' }
-  $('stream').onerror = () => { streamOn = false }
+// 이 페이지를 준 서버의 버전. 서버가 새 버전으로 바뀌면 페이지도 새로 받는다
+const VERSION = '__VERSION__'
+const TAB = Math.random().toString(36).slice(2)
+// 화면 서버가 이 시간 동안 응답하지 않으면 꺼진 것으로 본다
+const OFF_AFTER_MS = 4000
+const NOTICE_MS = 6000
 
-  async function refresh() {
-    try {
-      const r = await fetch('/api/state', { cache: 'no-store' })
-      if (!r.ok) throw new Error(r.status)
-      state = await r.json()
-      // 에이전트가 다시 주입되면 이전 스트림은 끝나지만 img 는 오류를 내지 않는다. 연결 수가 0 이면 다시 붙인다
-      if (!streamOn || state.clients === 0) startStream()
-    } catch {
-      state = null
-      streamOn = false
-    }
-    render()
-  }
+let status = null           // 서버가 준 마지막 상태 (/rt/status)
+let clockGap = 0            // 서버 시각 - 브라우저 시각
+let lastReply = Date.now()  // 화면 서버가 마지막으로 응답한 시각
+let streaming = false       // 화면 스트림을 연결했는지
+let pending = null          // 방금 누른 버튼. 응답이 올 때까지 문구를 먼저 바꾼다
+let failure = null          // 방금 누른 버튼이 실패한 이유. 잠시 보인 뒤 사라진다
+let imageSize = null        // 마지막으로 받은 화면 크기. 스트림을 다시 붙이는 동안에도 자리를 유지한다
+let blindAt = 0             // 켜진 카메라가 없어진 시각
 
-  function render() {
-    const s = state
-    const playing = s?.isPlaying, paused = s?.isPaused
-    $('game-text').textContent = !s ? '에이전트 연결 끊김' : !playing ? '게임: Play 아님 (에디트 모드)' : paused ? '게임: 일시정지' : '게임: 재생 중'
-    $('game-dot').style.background = !s ? 'var(--sub)' : paused ? 'var(--orange)' : playing ? '#6FCF97' : 'var(--sub)'
-    $('mode').textContent = !s ? '-' : paused ? '실시간 - 일시정지' : '실시간'
-    $('frame').textContent = !s ? 'f -' : paused || !playing ? `f ${s.shownFrame}` : `f ${s.shownFrame}  (${s.streamFps} fps)`
-    $('play').disabled = !s || playing
-    $('stop').disabled = !s || !playing
-    $('pause').disabled = !s || !playing
-    $('step').disabled = !s || !playing
-    $('pause').textContent = paused ? '게임 재생' : '게임 일시정지'
-    $('log').textContent = s?.lastError ? '에이전트: ' + s.lastError : ''
-  }
+const now = () => Date.now() + clockGap
+const elapsed = since => {
+  const s = Math.max(0, Math.floor((now() - since) / 1000))
+  return s < 60 ? `${s}초` : s < 3600 ? `${Math.floor(s / 60)}분` : s < 86400 ? `${Math.floor(s / 3600)}시간` : `${Math.floor(s / 86400)}일`
+}
+const during = since => now() - since >= 3000 ? `${elapsed(since)}째` : ''
+const line = (...parts) => parts.filter(Boolean).join(', ')
+const usual = ms => ms < 95000 ? `${Math.ceil(ms / 10000) * 10}초` : `${Math.round(ms / 60000)}분`
+const WAKE_HINT = '채팅에서 이어서 시키면 다시 켜져요'
 
-  $('play').onclick = () => post('/play')
-  $('stop').onclick = () => post('/stop')
-  $('pause').onclick = () => post(state?.isPaused ? '/resume' : '/pause')
-  $('step').onclick = () => post('/step')
-  refresh()
-  setInterval(refresh, 500)
+/**
+ * [상태 -> 화면]
+ * - 상태마다 아이콘, 제목 한 문장, 보조 설명 한 줄, 누를 수 있는 버튼만 정한다
+ * - image: live 는 그대로, dim 은 마지막 화면을 흐리게, none 은 화면 자리에 문구
+ * - 보여줄 화면이 있는지는 서버가 준 screen 으로 안다. img 의 load 는 스트림의 첫 프레임에만 와서 껐다 켜진 것을 알 수 없다
+ */
+function describe(s) {
+  if (!s) return Date.now() - lastReply > OFF_AFTER_MS
+    ? { icon: 'off', title: '꺼짐', detail: WAKE_HINT, image: 'none' }
+    : { icon: 'wait', title: '연결 중', detail: '', image: 'none' }
+  const hasImage = s.screen && imageSize
+  const wait = (title, detail) => ({ icon: 'wait', title, detail: line(detail, during(s.since)), image: hasImage ? 'dim' : 'none' })
+  switch (s.phase) {
+    case 'starting': return wait('여는 중', s.usualMs ? `보통 ${usual(s.usualMs)}쯤 걸려요` : `${s.step ? `${s.step}. ` : ''}처음에는 몇 분 걸릴 수 있어요`)
+    case 'syncing': return wait('코드 반영 중', '끝나면 이어서 진행돼요')
+    case 'loading': return wait('시작하는 중', '')
+    case 'stopping': return wait('정지하는 중', '')
+    case 'busy': return wait('작업 처리 중', now() - s.since > 60000 ? '오래 걸리면 채팅에서 확인을 요청하세요' : '끝나면 화면이 다시 움직여요')
+    case 'failed': return { icon: 'bad', title: s.title, detail: s.hint, error: s.error, image: 'none', act: s.canWake ? 'wake' : '' }
+    case 'off': return { icon: 'off', title: '꺼짐', detail: `${s.why ?? ''} ${s.canWake ? '' : WAKE_HINT}`.trim(), image: 'none', act: s.canWake ? 'wake' : '' }
+  }
+  const g = s.game
+  // 시작 전에 카메라가 없으면 아직 빈 장면이다. 검은 화면 대신 문구만 보여 준다
+  const image = hasImage && !g.screenError && (g.playing || g.cameras > 0) ? 'live' : 'none'
+  // 장면을 바꾸는 동안 잠깐 카메라가 없는 것은 정상이라 이어질 때만 알린다
+  if (g.cameras > 0) blindAt = 0
+  else blindAt ||= Date.now()
+  const blind = g.screenError ? '화면은 볼 수 없지만 조작은 돼요' : blindAt && Date.now() - blindAt > 1500 ? '켜진 카메라가 없어 화면이 비어 보일 수 있어요' : ''
+  const base = { image, error: g.screenError }
+  if (!g.playing) return { ...base, icon: 'ready', title: '준비됨', detail: g.screenError ? blind : '시작을 누르거나 채팅에서 시키세요', act: 'play' }
+  if (g.paused) return { ...base, icon: 'hold', title: '일시정지', detail: line(`${g.frame.toLocaleString()}번째 프레임`, blind), act: 'resume' }
+  return { ...base, icon: 'run', title: '실행 중', detail: blind || during(s.since), act: 'pause' }
+}
+
+const PENDING = { play: '시작하는 중', stop: '정지하는 중', wake: '여는 중' }
+const LABEL = { play: '시작', pause: '일시정지', resume: '계속', wake: '다시 켜기' }
+let keepFocus = false
+let recentKey = ''
+function render() {
+  // load 는 첫 프레임에만 온다. 해상도가 바뀌어도 맞게 매번 읽는다
+  if ($('stream').naturalWidth) imageSize = [$('stream').naturalWidth, $('stream').naturalHeight]
+  const v = describe(status)
+  if (pending && PENDING[pending.act]) Object.assign(v, { icon: 'wait', title: PENDING[pending.act], detail: '', act: '', image: v.image === 'live' ? 'dim' : v.image })
+  const notice = failure ?? (status?.notice && now() - status.notice.at < NOTICE_MS ? status.notice : null)
+  if (notice) Object.assign(v, { icon: 'bad', title: notice.title, detail: notice.detail })
+  const main = document.querySelector('main')
+  main.dataset.image = v.image
+  // 게임 화면 비율에 맞춘다. 세로 화면 게임은 세로로 크게 나온다
+  if (v.image !== 'none') $('stage').style.setProperty('--ratio', imageSize.join(' / '))
+  main.dataset.tone = v.icon
+  // 스크린 리더가 매번 다시 읽지 않게 바뀐 때만 쓴다
+  if ($('icon').dataset.name !== v.icon) { $('icon').dataset.name = v.icon; $('icon').innerHTML = ICONS[v.icon] }
+  const project = status?.slot ?? ''
+  if ($('project').textContent !== project) $('project').textContent = project
+  $('project').hidden = !project || !!notice
+  if ($('title').textContent !== v.title) $('title').textContent = v.title
+  $('detail').textContent = v.detail
+  $('more').hidden = !v.error
+  if ($('error').textContent !== (v.error ?? '')) $('error').textContent = v.error ?? ''
+
+  // 버튼이 숨으면 키보드 포커스가 사라진다. 다시 나타날 때 돌려준다
+  if ($('controls').contains(document.activeElement)) keepFocus = true
+  const act = v.act ?? ''
+  $('controls').hidden = !act
+  $('controls').ariaBusy = String(!!pending)
+  $('controls').dataset.count = act === 'pause' ? 2 : act === 'resume' ? 3 : 1
+  $('toggle').dataset.act = act
+  $('toggle').textContent = LABEL[act] ?? ''
+  $('toggle').title = act === 'pause' || act === 'resume' ? '스페이스 키' : ''
+  $('step').hidden = act !== 'resume'
+  $('stop').hidden = act !== 'pause' && act !== 'resume'
+  if (keepFocus && act) { if (!$('controls').contains(document.activeElement)) $('toggle').focus({ preventScroll: true }); keepFocus = false }
+
+  const items = status?.recent ?? []
+  $('recent').hidden = items.length === 0
+  const rows = items.map(r => [
+    `${r.who === 'ai' ? 'AI' : '나'}: ${r.text}${r.count > 1 ? ` ${r.count}번` : ''}${r.failed ? ' - 실패' : ''}`,
+    r.running ? during(r.at) || '진행 중' : now() - r.at < 5000 ? '방금' : `${elapsed(r.at)} 전`,
+  ])
+  const key = JSON.stringify(rows)
+  if (key !== recentKey) {
+    recentKey = key
+    $('recent').replaceChildren(...rows.map(([what, when]) => {
+      const li = document.createElement('li')
+      for (const [name, text] of [['what', what], ['when', when]]) { const e = document.createElement('span'); e.className = name; e.textContent = text; li.append(e) }
+      return li
+    }))
+  }
+  document.title = `${project} ${v.title}`.trim()
+}
+
+function take(s) {
+  // 서버 코드와 페이지 코드가 다르면 문구와 버튼이 어긋난다
+  if (s.version !== VERSION) { location.reload(); return }
+  // 화면 서버가 새로 떴으면 스트림이 끊긴 것이다. 짧게 끊기면 조회가 실패한 적이 없어 이것으로만 알 수 있다
+  if (status && status.pid !== s.pid) { $('stream').removeAttribute('src'); streaming = false }
+  status = s
+  clockGap = s.now - Date.now()
+  lastReply = Date.now()
+}
+
+/**
+ * [페이지가 실제로 보이는지]
+ * - Claude 데스크톱 앱의 브라우저 패널은 가려져도 document.hidden 이 false 다. 대신 화면 갱신이 초당 2번으로 준다 (실측)
+ * - 그래서 이어진 두 갱신의 간격을 재고, 연속 3번 느리거나 갱신이 멈추면 가려진 것으로 본다
+ */
+let slow = 0, measuring = 0
+function measure() {
+  if (measuring) { if (Date.now() - measuring > 1500) slow = 3; return }
+  measuring = Date.now()
+  requestAnimationFrame(a => requestAnimationFrame(b => { measuring = 0; slow = b - a > 250 ? slow + 1 : 0 }))
+}
+const shown = () => !document.hidden && slow < 3
+
+/**
+ * [화면 스트림 연결]
+ * - 스트림은 화면 서버가 계속 열어 둔다. 다시 붙이는 것은 화면 서버가 새로 켜졌을 때와 페이지가 다시 보일 때뿐이다
+ * - 가려진 페이지는 연결을 끊는다. 아무도 보지 않는데 Unity 가 화면을 그리고 압축하지 않게 한다
+ */
+function connect() {
+  const want = shown() && Date.now() - lastReply < OFF_AFTER_MS
+  if (want === streaming) return
+  streaming = want
+  if (want) $('stream').src = `/rt/stream?t=${Date.now()}`
+  else $('stream').removeAttribute('src')
+}
+$('stream').onload = render
+
+/**
+ * [상태 조회]
+ * - 앞 요청이 끝난 뒤에만 다음 요청을 보낸다. 겹쳐 보내면 브라우저 연결 한도(6개)를 채워 버튼 요청이 밀린다
+ * - 응답 실패는 화면 서버가 꺼졌다는 뜻뿐이다. Unity 가 응답하지 않는 것은 서버가 phase 로 알려 준다
+ */
+let timer
+async function poll() {
+  clearTimeout(timer)
+  measure()
+  try {
+    const r = await fetch(`/rt/status?tab=${TAB}&visible=${shown() ? 1 : 0}`, { cache: 'no-store', signal: AbortSignal.timeout(3000) })
+    take(await r.json())
+  } catch {
+    // 서버가 꺼지기 전에 알려 준 이유(off)는 그대로 두되 버튼은 받을 서버가 없으므로 숨긴다
+    if (Date.now() - lastReply > OFF_AFTER_MS && status) status = status.phase === 'off' ? { ...status, canWake: false } : null
+  }
+  connect()
+  render() // 경과 시간도 여기서 갱신된다
+  clearTimeout(timer)
+  timer = setTimeout(poll, 500)
+}
+document.addEventListener('visibilitychange', poll)
+
+function fail(title, detail) {
+  const f = failure = { title, detail }
+  setTimeout(() => { if (failure === f) { failure = null; render() } }, NOTICE_MS)
+}
+
+/**
+ * [버튼 처리]
+ * - 응답에 새 상태가 들어 있어 다음 조회를 기다리지 않고 바로 반영한다
+ * - Unity 가 바쁘면 서버는 접수만 하고 답한다. 그 뒤는 상태 문구가 알려 준다
+ */
+async function send(act) {
+  if (pending) return
+  pending = { act }
+  failure = null
+  render()
+  try {
+    const r = await fetch(act === 'wake' ? '/rt/wake' : `/rt/do/${act}`, { method: 'POST', signal: AbortSignal.timeout(10000) })
+    const j = await r.json()
+    if (j.status) take(j.status)
+    if (!j.ok) fail(`${{ ...LABEL, stop: '정지', step: '다음 프레임' }[act]} 실패`, j.error)
+  } catch { fail('연결 안 됨', '잠시 뒤 다시 누르세요') }
+  pending = null
+  render()
+}
+
+$('toggle').onclick = () => send($('toggle').dataset.act)
+$('step').onclick = () => send('step')
+$('stop').onclick = () => send('stop')
+addEventListener('keydown', e => {
+  // 버튼에 포커스가 있으면 스페이스는 그 버튼을 누른다
+  if (e.metaKey || e.ctrlKey || e.altKey || (e.key === ' ' && e.target.closest?.('button, summary'))) return
+  const act = $('controls').hidden ? '' : $('toggle').dataset.act
+  if (e.key === ' ' && (act === 'pause' || act === 'resume')) { e.preventDefault(); if (!e.repeat) send(act) }
+  if (e.key === 'ArrowRight' && act === 'resume') { e.preventDefault(); send('step') }
+})
+poll()
 </script>
 </body>
 </html>

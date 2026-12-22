@@ -1,72 +1,137 @@
-// 에디터 에이전트: 컴파일, 주입, 상태 확인
-import { execFileSync } from 'node:child_process'
+// 에디터 에이전트: 컴파일, 사본에 설치, 상태 조회, 명령
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { freePort } from './net.ts'
-import { RT_HOME, type Slot, saveSlot } from './slot.ts'
-import { editorAppPath, scriptEval } from './unity.ts'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { ROOT, RT_HOME, writeAtomic } from './files.ts'
+import type { Slot } from './slot.ts'
+import { freePort, run } from './sys.ts'
+import { compilerPaths, editorAppPath } from './unity.ts'
 
-const AGENT_SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'agent', 'RtAgent.cs')
+// 사본의 Packages 아래에만 만드는 폴더. 원본 반영(sync)에서 제외한다
+export const AGENT_PACKAGE = 'com.fujigraphics.unity-rt-agent'
+// 에이전트가 읽는 설정 (포트, 해상도). 에이전트가 포트를 옮기면 직접 고쳐 쓴다
+export const AGENT_CONFIG = 'Library/unity-rt.json'
+
+const AGENT_DLL = 'UnityRt.Editor.dll'
+const SOURCES = readdirSync(join(ROOT, 'agent')).filter(f => f.endsWith('.cs')).sort().map(f => join(ROOT, 'agent', f))
 
 /**
  * [에이전트 dll 컴파일]
- * - 해당 Unity 설치에 들어 있는 Roslyn 과 참조 dll 로 컴파일한다. 별도 SDK 불필요
- * - 파일명에 소스와 Unity 버전의 해시를 넣는다. 같은 도메인에서 LoadFrom 은 같은 경로를 다시 읽지 않기 때문
- * - 반환값: dll 경로
+ * - 해당 Unity 설치에 들어 있는 컴파일러와 참조 dll 을 쓴다. 별도 SDK 불필요
+ * - 프로젝트가 아니라 여기서 컴파일하는 이유: 프로젝트에 컴파일 오류가 있어도 dll 은 올라온다
+ * - 결과는 소스와 Unity 버전의 해시로 구분해 다시 쓴다
  */
-export function buildAgent(editorVersion: string): string {
-  const src = readFileSync(AGENT_SRC)
-  const hash = createHash('sha256').update(src).update(editorVersion).digest('hex').slice(0, 12)
+async function buildAgent(editorVersion: string): Promise<string> {
+  const hash = createHash('sha256').update(editorVersion)
+  for (const f of SOURCES) hash.update(readFileSync(f))
   const outDir = join(RT_HOME, 'agent')
-  const out = join(outDir, `UnityRt.Agent-${hash}.dll`)
+  // 어셈블리 이름은 -out 의 파일 이름으로 정해지고, Unity 는 dll 파일 이름과 다르면 로드하지 않는다. 그래서 폴더로 구분한다
+  const built = join(outDir, `${editorVersion}-${hash.digest('hex').slice(0, 12)}`)
+  const out = join(built, AGENT_DLL)
   if (existsSync(out)) return out
-  mkdirSync(outDir, { recursive: true })
 
-  const scripting = join(editorAppPath(editorVersion), 'Contents', 'Resources', 'Scripting')
+  const { scripting, dotnet, csc } = compilerPaths(await editorAppPath(editorVersion))
   const api = join(scripting, 'UnityReferenceAssemblies', 'unity-4.8-api')
-  const engineDir = join(scripting, 'Managed', 'UnityEngine')
+  const engine = join(scripting, 'Managed', 'UnityEngine')
   const refs = [
-    join(api, 'mscorlib.dll'), join(api, 'System.dll'), join(api, 'System.Core.dll'),
-    join(api, 'Facades', 'netstandard.dll'),
-    ...readdirSync(engineDir).filter(f => f.endsWith('.dll')).map(f => join(engineDir, f)),
+    join(api, 'mscorlib.dll'), join(api, 'System.dll'), join(api, 'System.Core.dll'), join(api, 'Facades', 'netstandard.dll'),
+    ...readdirSync(engine).filter(f => f.endsWith('.dll')).map(f => join(engine, f)),
   ]
-  execFileSync(join(scripting, 'NetCoreRuntime', 'dotnet'), [
-    join(scripting, 'DotNetSdkRoslyn', 'csc.dll'),
-    '-nologo', '-noconfig', '-nostdlib', '-target:library', '-optimize', '-langversion:9',
-    `-out:${out}`, ...refs.map(r => `-r:${r}`), AGENT_SRC,
-  ], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const tmp = join(outDir, `build-${process.pid}`)
+  mkdirSync(tmp, { recursive: true })
+  const r = await run(dotnet, [csc, '-nologo', '-noconfig', '-nostdlib', '-target:library', '-optimize', '-langversion:9',
+    '-nowarn:0649', `-out:${join(tmp, AGENT_DLL)}`, ...refs.map(f => `-r:${f}`), ...SOURCES])
+  if (!r.ok) throw new Error(`에이전트 컴파일 실패 (Unity ${editorVersion})\n${(r.stdout || r.stderr).trim().split('\n').slice(0, 10).join('\n')}`)
+  rmSync(built, { recursive: true, force: true })
+  renameSync(tmp, built)
   return out
 }
 
 /**
- * [에이전트 주입]
- * - Unity CLI script eval 로 dll 을 올리고 Start 를 부른다
- * - 반환값: 에이전트가 돌려준 상태 문자열
+ * [사본에 에이전트 설치]
+ * - 에디터를 켜기 전에 부른다. 켜진 에디터에 패키지를 더하면 전체를 다시 컴파일한다
+ * - 임베디드 패키지로 넣어 에디터가 켜질 때와 도메인 리로드 뒤에 스스로 시작한다
  */
-export async function injectAgent(slot: Slot): Promise<string> {
-  const dll = buildAgent(slot.editorVersion)
-  const port = slot.agentPort ?? await freePort()
-  // 이전 빌드의 에이전트가 같은 도메인에 남아 포트를 잡고 있으면 먼저 내린다 (dll 이 바뀌면 타입도 다른 타입)
-  const code = `foreach (var a in System.AppDomain.CurrentDomain.GetAssemblies()) {
-  if (!a.GetName().Name.StartsWith("UnityRt.Agent") || a.Location == ${JSON.stringify(dll)}) continue;
-  a.GetType("UnityRt.Agent")?.GetMethod("Stop")?.Invoke(null, null);
-}
-var asm = System.Reflection.Assembly.LoadFrom(${JSON.stringify(dll)});
-return (string)asm.GetType("UnityRt.Agent").GetMethod("Start").Invoke(null, new object[] { ${port} });`
-  const result = scriptEval(slot.project, code)
-  slot.agentPort = port
-  saveSlot(slot)
-  return String(result)
+export async function installAgent(slot: Slot): Promise<void> {
+  const dll = await buildAgent(slot.editorVersion)
+  const dir = join(slot.project, 'Packages', AGENT_PACKAGE)
+  const target = join(dir, 'Editor', AGENT_DLL)
+  if (!existsSync(target) || !readFileSync(target).equals(readFileSync(dll))) {
+    rmSync(dir, { recursive: true, force: true })
+    mkdirSync(join(dir, 'Editor'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: AGENT_PACKAGE, version: '1.0.0', displayName: 'unity-rt agent (slot copy only)' }, null, 2))
+    copyFileSync(dll, target)
+  }
+  const old = readConfig(slot)
+  // 원본을 Unity 로 연 적이 없으면 Library 가 없다
+  mkdirSync(join(slot.project, 'Library'), { recursive: true })
+  writeAtomic(join(slot.project, AGENT_CONFIG), JSON.stringify({ slot: slot.name, port: await freePort(), width: old?.width ?? 0, height: old?.height ?? 0 }))
 }
 
-export async function agentState(slot: Slot): Promise<Record<string, unknown> | undefined> {
-  if (!slot.agentPort) return undefined
+type AgentConfig = { slot: string, port: number, width: number, height: number }
+
+function readConfig(slot: Slot): AgentConfig | undefined {
+  const file = join(slot.project, AGENT_CONFIG)
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as AgentConfig : undefined
+}
+
+export function agentPort(slot: Slot): number | undefined {
+  return readConfig(slot)?.port
+}
+
+// 에이전트가 주는 상태 (agent/RtAgent.cs State)
+export type AgentState = {
+  slot: string, pid: number, instance: string, unity: string
+  isPlaying: boolean, willPlay: boolean, isPaused: boolean, isCompiling: boolean, isUpdating: boolean
+  isResolving: boolean, resolveError: string | null, refreshes: number, refreshCompiling: boolean
+  compileFailed: boolean, compileErrors: string[], activity: string, activityAgeMs: number
+  // 마지막으로 게임을 시작한 시각 (ms). 이번에 켠 뒤 시작한 적이 없으면 0
+  playedAt: number
+  frame: number, scene: string, cameras: number, width: number, height: number
+  screenError: string | null, commandError: string | null
+  tickAgeMs: number, shownFrame: number, streams: number
+}
+
+// ok: 응답함, refused: 연결할 수 없음 (켜는 중이거나 도메인 리로드 중), slow: 연결은 됐는데 응답이 늦음
+export type AgentReply = { kind: 'ok', state: AgentState } | { kind: 'refused' } | { kind: 'slow' }
+
+/**
+ * [에이전트 상태 조회]
+ * - 바쁨과 끊김을 구분해 돌려준다. 하나로 합치면 살아 있는 에디터를 끊긴 것으로 보게 된다
+ * - 응답의 슬롯 이름과 pid 를 대조한다. 리로드로 포트가 빈 사이 다른 프로그램이 그 포트를 쓸 수 있다
+ */
+export async function askAgent(slot: Slot): Promise<AgentReply> {
+  const port = agentPort(slot)
+  if (!port) return { kind: 'refused' }
   try {
-    const r = await fetch(`http://127.0.0.1:${slot.agentPort}/state`, { signal: AbortSignal.timeout(1500) })
-    return r.ok ? await r.json() as Record<string, unknown> : undefined
-  } catch {
-    return undefined
+    const r = await fetch(`http://127.0.0.1:${port}/state`, { signal: AbortSignal.timeout(2500) })
+    const state = await r.json() as AgentState
+    return state.slot === slot.name && state.pid === slot.editorPid ? { kind: 'ok', state } : { kind: 'refused' }
+  } catch (e) {
+    return (e as Error).name === 'TimeoutError' ? { kind: 'slow' } : { kind: 'refused' }
   }
+}
+
+export type CommandReply = { ok: boolean, accepted?: boolean, error?: string, state?: AgentState }
+
+/**
+ * [에이전트에 명령 보내기]
+ * - accepted: 에디터가 바빠 아직 실행되지 않음. 실행 결과는 상태로 확인한다
+ * - 응답을 받기 전에 연결이 끊긴 것도 accepted 로 본다. Play 시작은 도메인 리로드로 연결이 바로 끊길 수 있다
+ */
+export async function tellAgent(slot: Slot, action: string, query: Record<string, string> = {}): Promise<CommandReply> {
+  const port = agentPort(slot)
+  const q = new URLSearchParams(query).toString()
+  let r: Response
+  try {
+    r = await fetch(`http://127.0.0.1:${port}/${action}${q ? `?${q}` : ''}`, { method: 'POST', signal: AbortSignal.timeout(5000) })
+  } catch (e) {
+    if (((e as Error).cause as NodeJS.ErrnoException | undefined)?.code === 'ECONNREFUSED') return { ok: false, error: '에디터가 코드를 다시 불러오는 중' }
+    return { ok: true, accepted: true }
+  }
+  return await r.json().catch(() => ({ ok: true, accepted: true })) as CommandReply
+}
+
+export async function movePort(slot: Slot): Promise<void> {
+  await tellAgent(slot, 'move-port')
 }

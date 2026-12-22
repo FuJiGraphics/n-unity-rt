@@ -1,0 +1,57 @@
+// 파일 반영 출력 해석, 최근 작업 묶기, 슬롯 이름 검사
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { isNewer } from '../src/files.ts'
+import { type Entry, summarize } from '../src/recent.ts'
+import { checkName, parseRsync } from '../src/slot.ts'
+import { run } from '../src/sys.ts'
+import { splitFrames } from '../src/view.ts'
+
+test('rsync 출력에서 바뀐 파일과 지운 파일만 뽑는다', () => {
+  const text = ['>f.st.... Scripts/A.cs', '>f+++++++ 한글 폴더/새 파일.cs', '.d..t.... Scripts/', '.f...p.... Scripts/B.cs', 'cd+++++++ New/', '*deleting Old.cs', '*deleting OldDir/', 'cannot delete non-empty directory: X', ''].join('\n')
+  assert.deepEqual(parseRsync(text), [
+    { path: 'Scripts/A.cs', kind: 'copy' }, { path: '한글 폴더/새 파일.cs', kind: 'copy' }, { path: 'Old.cs', kind: 'delete' }])
+})
+
+test('자모가 분리된 한글 이름은 입력한 이름과 같게 본다', () => {
+  assert.equal(checkName('스피너'.normalize('NFD')), '스피너'.normalize('NFC'))
+})
+
+test('macOS 기본 rsync 로 한글 파일 이름을 그대로 얻는다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'unity-rt-test-'))
+  mkdirSync(join(dir, '원본/스크립트'), { recursive: true })
+  mkdirSync(join(dir, '사본'))
+  writeFileSync(join(dir, '원본/스크립트/플레이어 [1].cs'), '')
+  const r = await run('rsync', ['-rlpt', '-8', '--itemize-changes', `${dir}/원본/`, `${dir}/사본/`])
+  rmSync(dir, { recursive: true })
+  assert.deepEqual(parseRsync(r.stdout), [{ path: '스크립트/플레이어 [1].cs', kind: 'copy' }])
+})
+
+test('이어진 같은 작업은 횟수로 묶고 실패는 따로 둔다', () => {
+  const e = (text: string, at: number, failed = false): Entry => ({ id: `${at}`, at, end: at, who: 'ai', kind: 'other', text, pid: 0, failed })
+  const r = summarize([e('A', 1), e('B', 2), e('B', 3), e('B', 4, true)], new Set(), 10)
+  assert.deepEqual(r.map(x => [x.text, x.count, x.failed]), [['B', 1, true], ['B', 2, false], ['A', 1, false]])
+})
+
+test('상위 폴더를 가리키는 슬롯 이름을 막는다', () => {
+  for (const bad of ['', '.', '..', '../a', 'a/b', '.hidden']) assert.throws(() => checkName(bad))
+  for (const good of ['Spinner', '한글 이름', 'a-2', 'v6000.6.4']) assert.equal(checkName(good), good)
+})
+
+test('버전 비교는 숫자로 한다', () => {
+  assert.ok(isNewer('0.10.0', '0.9.9'))
+  assert.ok(!isNewer('0.2.0', '0.2.0'))
+})
+
+test('스트림이 아무 데서 잘려 와도 JPEG 를 온전하게 꺼낸다', () => {
+  const frame = (body: string) => Buffer.from(`--rtframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${body.length}\r\n\r\n${body}\r\n`)
+  const all = Buffer.concat([frame('a\r\n\r\nb'), frame(''), frame('ccc')])
+  for (let cut = 0; cut <= all.length; cut++) {
+    const first = splitFrames(all.subarray(0, cut)), second = splitFrames(Buffer.concat([first.rest, all.subarray(cut)]))
+    assert.deepEqual([...first.frames, ...second.frames].map(String), ['a\r\n\r\nb', '', 'ccc'])
+    assert.equal(second.rest.length, 0)
+  }
+})

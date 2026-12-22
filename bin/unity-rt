@@ -1,0 +1,17 @@
+#!/bin/sh
+# unity-rt 실행 파일. Claude Code 는 플러그인의 bin 폴더를 PATH 에 넣으므로 이름만으로 실행된다
+# exec: 중간에 sh 가 남지 않아야 종료 신호가 node 에 바로 간다
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in /*) self=$link ;; *) self=$(dirname "$self")/$link ;; esac
+done
+if ! command -v node >/dev/null 2>&1; then
+  echo "[rt] Node.js 가 없음. 22.18 이상을 설치한 뒤 다시 실행" >&2
+  exit 1
+fi
+if ! node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)'; then
+  echo "[rt] Node.js $(node --version) 은 지원하지 않음. 22.18 이상이 필요" >&2
+  exit 1
+fi
+exec node "$(dirname "$self")/rt.ts" "$@"

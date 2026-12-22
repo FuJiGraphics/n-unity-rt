@@ -1,0 +1,205 @@
+// 게임 조작, 코드 반영. 목표 상태가 될 때까지 기다린 뒤 결과를 돌려준다
+import { join } from 'node:path'
+import { agentPort, type AgentState, askAgent, tellAgent } from './agent.ts'
+import { clearImportPending, importPending, pipelineReady, type Slot, slotDir, type SyncResult, syncSlot } from './slot.ts'
+import { isAlive, sleep } from './sys.ts'
+import { cliError, unity } from './unity.ts'
+
+/**
+ * [상태가 조건에 맞을 때까지 대기]
+ * - 바쁘거나 코드를 다시 불러오는 동안은 계속 기다린다. 에디터가 꺼지면 바로 실패한다
+ * - done 이 문자열을 던지면(throw) 그대로 실패한다
+ * - 반환값: 조건에 맞은 상태
+ */
+async function waitState(slot: Slot, what: string, timeoutMs: number, done: (s: AgentState) => boolean): Promise<AgentState> {
+  const start = Date.now()
+  let seen: AgentState | undefined
+  while (Date.now() - start < timeoutMs) {
+    const r = await askAgent(slot)
+    if (r.kind === 'ok') { seen = r.state; if (done(r.state)) return r.state }
+    else if (!await isAlive(slot.editorPid, slot.project)) throw new Error(`${what} 중 Unity 가 꺼짐. 로그: ${join(slotDir(slot.name), 'editor.log')}`)
+    await sleep(150)
+  }
+  throw new Error(`${Math.round(timeoutMs / 1000)}초 동안 기다렸지만 아직 ${what} 중. 실패한 것은 아니며 계속 진행될 수 있음 (${seen ? describe(seen) : '에디터 응답 없음'})`)
+}
+
+const isCalm = (s: AgentState) => !s.isCompiling && !s.isUpdating && !s.isResolving && s.tickAgeMs < 1000
+
+/**
+ * [명령을 받을 수 있을 때까지 대기]
+ * - 컴파일, 임포트, 코드 다시 불러오기가 끝난 상태. 잠깐 한가한 틈을 끝난 것으로 보지 않게 두 번 연속 확인한다
+ */
+export async function waitCalm(slot: Slot, timeoutMs = 600_000): Promise<AgentState> {
+  let calm = 0
+  return waitState(slot, '코드 반영', timeoutMs, s => (calm = isCalm(s) ? calm + 1 : 0) >= 2)
+}
+
+export function describe(s: AgentState): string {
+  const mode = !s.isPlaying ? '정지' : s.isPaused ? '일시정지' : '실행 중'
+  return `${mode}, 장면 ${s.scene || '(없음)'}, 프레임 ${s.frame}, ${s.width}x${s.height}`
+}
+
+/**
+ * [공식 CLI 명령을 쓸 수 있는지]
+ * - 컴파일 오류가 있는 채로 켠 에디터에는 CLI 서버가 없다. CLI 의 연결 오류 대신 컴파일 오류를 알린다
+ */
+export async function requireCli(slot: Slot): Promise<void> {
+  const s = await waitCalm(slot)
+  if (s.compileFailed && !await pipelineReady(slot)) throw new Error(`컴파일 오류를 고치고 unity-rt sync 를 실행해야 쓸 수 있음\n${s.compileErrors.join('\n')}`)
+}
+
+// ---------------- 조작 ----------------
+
+async function tell(slot: Slot, action: string, query?: Record<string, string>): Promise<void> {
+  const r = await tellAgent(slot, action, query)
+  if (!r.ok) throw new Error(r.error ?? `${action} 실패`)
+}
+
+/**
+ * [게임 시작]
+ * - 실행 중이 되고 첫 프레임이 돌 때까지 기다린다
+ * - 컴파일 오류가 있거나, 시작했다가 바로 정지하면 이유와 함께 실패한다
+ */
+export async function play(slot: Slot, scene: string | undefined, timeoutMs: number): Promise<AgentState> {
+  const before = await waitCalm(slot)
+  if (before.isPlaying && !scene) return before
+  if (before.compileFailed) throw new Error(`컴파일 오류가 있어 시작할 수 없음\n${before.compileErrors.join('\n')}`)
+  await tell(slot, 'play', scene ? { scene } : {})
+  let entered = false, idle = 0
+  return waitState(slot, '게임 시작', timeoutMs, s => {
+    if (s.isPlaying) { entered = true; return s.tickAgeMs < 1000 && s.activity === 'EnteredPlayMode' && (s.isPaused || s.frame > 1) }
+    if (s.commandError) throw new Error(s.commandError)
+    idle = s.willPlay || s.tickAgeMs > 1000 ? 0 : idle + 1
+    // 150ms 간격으로 3초 넘게 Play 로 넘어갈 기미가 없음
+    if (entered || idle > 20) throw new Error(`게임이 ${entered ? '시작하자마자 정지됨' : '시작되지 않음'}. 확인: unity-rt logs ${slot.name} --level error`)
+    return false
+  })
+}
+
+export async function stop(slot: Slot): Promise<AgentState> {
+  await waitState(slot, '응답 대기', 60_000, () => true)
+  await tell(slot, 'stop')
+  return waitState(slot, '게임 정지', 120_000, s => !s.isPlaying && !s.willPlay && s.tickAgeMs < 1000)
+}
+
+export async function pause(slot: Slot, paused: boolean): Promise<AgentState> {
+  const before = await waitState(slot, '응답 대기', 60_000, () => true)
+  if (!before.isPlaying) throw new Error('실행 중이 아님')
+  await tell(slot, paused ? 'pause' : 'resume')
+  return waitState(slot, paused ? '일시정지' : '재개', 60_000, s => s.isPaused === paused)
+}
+
+export async function step(slot: Slot, count: number): Promise<AgentState> {
+  let s = await waitState(slot, '응답 대기', 60_000, () => true)
+  if (!s.isPlaying) throw new Error('실행 중이 아님')
+  if (!s.isPaused) s = await pause(slot, true)
+  for (let i = 0; i < count; i++) {
+    const from = s.frame
+    await tell(slot, 'step')
+    s = await waitState(slot, '다음 프레임', 60_000, n => n.frame > from && n.isPaused)
+  }
+  return s
+}
+
+// ---------------- eval, 조건 대기, 화면 저장 ----------------
+
+/**
+ * [C# 실행]
+ * - 찾지 못한 이름은 using 을 자동으로 더한다 (한 네임스페이스에만 있을 때)
+ */
+export async function evalCode(slot: Slot, source: { code: string } | { file: string }, timeoutSec: number): Promise<unknown> {
+  const input = 'code' in source ? ['--code', source.code] : ['--file', source.file]
+  const r = await unity(['command', '--project-path', slot.project, '--result-only', '--format', 'json', 'script', 'eval', '--',
+    ...input, '--auto-import', 'true', '--timeout', String(timeoutSec)], (timeoutSec + 15) * 1000)
+  if (!r.ok) throw new Error(cliError(r))
+  return JSON.parse(r.stdout)
+}
+
+/**
+ * [조건이 참이 될 때까지 대기]
+ * - 조건은 에디터 안에 한 번 등록해 매 프레임 검사한다. pause 면 참이 된 그 자리에서 멈춘다
+ * - 반환값: 참이 된 프레임 번호
+ */
+export async function waitCondition(slot: Slot, condition: string, pauseWhenMet: boolean, timeoutMs: number): Promise<number> {
+  await requireCli(slot)
+  const key = await evalCode(slot, { code: `return UnityRt.Agent.Watch(() => (${condition}), ${pauseWhenMet});` }, 30) as string
+  const [instance, id] = key.split('/')
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    const reply = await askAgent(slot)
+    if (reply.kind === 'ok') {
+      if (reply.state.instance !== instance) throw new Error('기다리는 동안 코드를 다시 불러와 조건이 사라짐 (컴파일 또는 게임 시작). 게임을 시작한 뒤 다시 실행')
+      const r = await fetch(`http://127.0.0.1:${agentPort(slot)}/watch?id=${id}`, { signal: AbortSignal.timeout(5000) }).then(x => x.json(), () => ({})) as { met?: boolean, frame?: number, error?: string }
+      if (r.error) throw new Error(`조건 검사 중 오류: ${r.error}`)
+      if (r.met) return r.frame!
+    } else if (!await isAlive(slot.editorPid, slot.project)) throw new Error('기다리는 동안 Unity 가 꺼짐')
+    await sleep(150)
+  }
+  await tellAgent(slot, 'unwatch', { id })
+  const s = await waitState(slot, '응답 대기', 10_000, () => true)
+  throw new Error(`${Math.round(timeoutMs / 1000)}초 안에 조건이 참이 되지 않음 (${describe(s)})`)
+}
+
+/**
+ * [게임 화면 PNG]
+ * - 뷰어와 같은 방식으로 그린다. Overlay UI 를 포함하고, 게임 프레임을 진행시키지 않는다
+ */
+export async function shot(slot: Slot): Promise<Buffer> {
+  await waitCalm(slot, 60_000)
+  const r = await fetch(`http://127.0.0.1:${agentPort(slot)}/shot`, { signal: AbortSignal.timeout(30_000) })
+  if (!r.ok) throw new Error(((await r.json()) as { error: string }).error)
+  return Buffer.from(await r.arrayBuffer())
+}
+
+export async function resize(slot: Slot, width: number, height: number): Promise<AgentState> {
+  await waitCalm(slot, 60_000)
+  await tell(slot, 'size', { width: String(width), height: String(height) })
+  return waitState(slot, '크기 변경', 30_000, s => width === 0 || (s.width === width && s.height === height))
+}
+
+// ---------------- 코드 반영 ----------------
+
+/**
+ * [켜진 에디터에 원본 변경 반영]
+ * - 잠금 안에서 부른다. 이번에 시작한 컴파일의 결과를 기다린다. 이전 결과를 읽으면 옛 코드를 새 코드로 착각한다
+ * - 끝난 것으로 보는 경우: 새 코드를 불러옴(instance 가 바뀜), 컴파일 실패, 바뀐 어셈블리가 없음
+ */
+export async function syncRunning(slot: Slot, keep: boolean): Promise<SyncResult> {
+  const before = await waitCalm(slot)
+  if (before.isPlaying) throw new Error(`실행 중에는 반영할 수 없음. 정지하고 반영한 뒤 다시 시작하려면: unity-rt sync ${slot.name} --play`)
+  const unfinished = importPending(slot.name)
+  const result = await syncSlot(slot, keep)
+  const { touched } = result
+  if (touched.length > 0 || unfinished) {
+    if (unfinished || touched.some(p => p === join('Packages', 'manifest.json') || /^Packages\/[^/]+\/package\.json$/.test(p))) {
+      await tell(slot, 'resolve')
+      const s = await waitCalm(slot)
+      if (s.resolveError) throw new Error(`패키지 반영 실패\n${s.resolveError}`)
+    }
+    const start = Date.now()
+    const { instance, refreshes } = await waitState(slot, '코드 반영', 60_000, () => true)
+    await tell(slot, 'refresh')
+    let calm = 0
+    await waitState(slot, '코드 반영', 1_800_000, s => {
+      if (s.commandError) throw new Error(s.commandError)
+      const finished = s.instance !== instance || (s.refreshes > refreshes && !s.refreshCompiling)
+        || (s.activity === 'compiled' && s.activityAgeMs < Date.now() - start && (s.compileFailed || s.activityAgeMs > 3500))
+      return (calm = finished && isCalm(s) ? calm + 1 : 0) >= 2
+    })
+  }
+  clearImportPending(slot.name)
+  // 바뀐 것이 없어도 확인한다. 오류가 남은 채 다시 실행했을 때 성공으로 보이면 안 된다
+  const after = await waitCalm(slot)
+  // 오류가 있는 채로 켠 에디터는 오류를 고쳐야 CLI 서버가 뜬다. 다음 명령이 바로 되도록 기다린다
+  if (before.compileFailed && !after.compileFailed) for (let i = 0; i < 60 && !await pipelineReady(slot); i++) await sleep(500)
+  if (after.compileFailed) throw new CompileError(result, after.compileErrors.join('\n'))
+  return result
+}
+
+export class CompileError extends Error {
+  result: SyncResult
+  constructor(result: SyncResult, errors: string) {
+    super(`컴파일 오류\n${errors}`)
+    this.result = result
+  }
+}

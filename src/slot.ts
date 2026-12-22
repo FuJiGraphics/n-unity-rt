@@ -1,47 +1,85 @@
 // 슬롯: 원본 프로젝트의 APFS clone 사본 + 그 사본을 연 batchmode 에디터
-// 원본 프로젝트는 읽기만 한다. pipeline 패키지는 사본에만 설치한다.
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
-import { freePort, listenSockets, processGroup } from './net.ts'
-import { editorAppPath, editorBinary, projectEditorVersion, unity } from './unity.ts'
+// 원본 프로젝트는 읽기만 한다. pipeline 패키지와 에이전트는 사본에만 설치한다
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { AGENT_CONFIG, AGENT_PACKAGE, agentPort, installAgent, movePort } from './agent.ts'
+import { RT_HOME, writeAtomic } from './files.ts'
+import { findProcesses, freePort, isAlive, listenSockets, processGroup, run, sleep, terminate } from './sys.ts'
+import { cliError, editorAppPath, editorBinary, projectEditorVersion, unity } from './unity.ts'
 
-export const RT_HOME = process.env.UNITY_RT_HOME ?? join(homedir(), '.unity-rt')
 const SLOTS = join(RT_HOME, 'slots')
 
 // 사본에 가져갈 폴더. Temp, Logs, .git 은 가져가지 않는다
 const CLONE_DIRS = ['Assets', 'Packages', 'ProjectSettings', 'Library', 'UserSettings']
 // 원본 에디터의 실행 흔적. 남아 있으면 사본 에디터가 원본 에디터와 포트, 잠금을 다툰다
-const STALE_FILES = ['Library/EditorInstance.json', 'Library/ilpp.pid', 'Library/Pipeline/.unity-pipeline-port']
+const STALE_FILES = ['Library/EditorInstance.json', 'Library/ilpp.pid', 'Library/Pipeline/.unity-pipeline-port', AGENT_CONFIG]
 
 export type Slot = {
   name: string
   source: string
   project: string
   editorVersion: string
+  // 사본 제품 이름 뒤에 붙이는 글자. 슬롯마다 달라야 로그인 정보와 저장 파일이 섞이지 않는다
+  suffix: string
+  // 사본 만들기가 끝났는지. 중간에 끊긴 사본은 다음 up 이 지우고 다시 만든다
+  created: boolean
   editorPid?: number
-  agentPort?: number
+  // 에디터를 켠 rt 버전. 에이전트가 그 버전이다
+  editorRt?: string
+  // 켜는 중이면 있다. pid 는 켜고 있는 rt
+  starting?: { at: number, pid: number, step: string }
+  // 지난번에 켜는 데 걸린 시간. 화면에서 "보통 N초" 로 보여 준다
+  lastStartMs?: number
+  stopped?: { at: number, why: string }
+  failed?: { at: number, title: string, hint: string, detail: string }
   viewerPid?: number
   viewerPort?: number
+  viewerRt?: string
 }
 
-// 슬롯 폴더 안의 수명 관리 파일 (src/life.ts). 슬롯을 끄면 owners, waits 는 비운다
-export const LIFE_DIRS = { owners: 'owners', busy: 'busy', waits: 'waits' }
-export const USED_FILE = 'used'
+// ---------------- 슬롯 파일 ----------------
+
+/**
+ * [슬롯 이름 검사]
+ * - 이름이 폴더 이름이 된다. '.', '..', '/' 를 받으면 다른 슬롯이나 상위 폴더를 지울 수 있다
+ * - 반환값: NFC 로 통일한 이름. macOS 폴더 이름은 한글 자모가 분리된 형식(NFD)일 수 있어 입력한 이름과 문자열이 다르다
+ */
+export function checkName(name: string): string {
+  if (!name || name.startsWith('.') || /[/\\\0]/.test(name)) throw new Error(`슬롯 이름으로 쓸 수 없음: "${name}"`)
+  return name.normalize('NFC')
+}
 
 export function slotDir(name: string): string {
-  return join(SLOTS, name)
+  return join(SLOTS, checkName(name))
+}
+
+export function slotExists(name: string): boolean {
+  return existsSync(join(slotDir(name), 'slot.json'))
+}
+
+export function slotNames(): string[] {
+  return existsSync(SLOTS) ? readdirSync(SLOTS).filter(n => !n.startsWith('.') && slotExists(n)).map(checkName).sort() : []
 }
 
 export function loadSlot(name: string): Slot {
-  const file = join(slotDir(name), 'slot.json')
-  if (!existsSync(file)) throw new Error(`슬롯 없음: ${name}`)
-  return JSON.parse(readFileSync(file, 'utf8'))
+  if (!slotExists(name)) {
+    const names = slotNames()
+    throw new Error(`슬롯 없음: ${name}. ${names.length ? `있는 슬롯: ${names.join(', ')}` : '먼저 실행: unity-rt up <프로젝트 폴더>'}`)
+  }
+  const slot = JSON.parse(readFileSync(join(slotDir(name), 'slot.json'), 'utf8')) as Slot
+  // 0.1.7 이하가 만든 슬롯에는 suffix, created 가 없다. 그 버전의 값을 채워 기존 로그인 정보를 유지한다
+  return { ...slot, suffix: slot.suffix ?? ' (rt)', created: slot.created ?? true }
 }
 
-export function saveSlot(slot: Slot): void {
-  writeFileSync(join(slotDir(slot.name), 'slot.json'), JSON.stringify(slot, null, 2))
+/**
+ * [슬롯 값 바꾸기]
+ * - 잠금 안에서만 부른다. 파일을 다시 읽고 준 값만 바꿔서, 그사이 다른 rt 가 바꾼 값을 덮지 않는다
+ */
+export function updateSlot(name: string, patch: Partial<Slot>): Slot {
+  const slot = { ...loadSlot(name), ...patch }
+  writeAtomic(join(slotDir(name), 'slot.json'), JSON.stringify(slot, null, 2))
+  return slot
 }
 
 /**
@@ -50,18 +88,18 @@ export function saveSlot(slot: Slot): void {
  * - 잠금 파일에 pid 를 쓴다. 그 pid 가 살아 있는 rt 가 아니면 남은 잠금으로 보고 가져온다
  * - 반환값: 잠금 해제 함수. 다른 rt 가 잡고 있으면 undefined
  */
-export function tryLockSlot(name: string): (() => void) | undefined {
-  const dir = slotDir(name)
-  mkdirSync(dir, { recursive: true })
-  const file = join(dir, 'rt.lock')
+export async function tryLockSlot(name: string): Promise<(() => void) | undefined> {
+  const file = join(slotDir(name), 'rt.lock')
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       writeFileSync(file, String(process.pid), { flag: 'wx' })
       return () => rmSync(file, { force: true })
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
-      if (isAlive(Number(readFileSync(file, 'utf8')), 'rt.ts')) return undefined
-      rmSync(file, { force: true })
+      const holder = readFileSync(file, 'utf8')
+      if (await isAlive(Number(holder), 'rt.ts')) return undefined
+      // 확인하는 사이 다른 rt 가 새로 잡았으면 지우지 않는다
+      if (existsSync(file) && readFileSync(file, 'utf8') === holder) rmSync(file, { force: true })
     }
   }
   return undefined
@@ -72,73 +110,97 @@ export function tryLockSlot(name: string): (() => void) | undefined {
  * - 다른 rt 가 잡고 있으면 풀릴 때까지 기다린다 (첫 에디터 실행은 수 분 걸릴 수 있다)
  * - 반환값: 잠금 해제 함수
  */
-export async function lockSlot(name: string, log: (s: string) => void = console.error): Promise<() => void> {
-  const deadline = Date.now() + 15 * 60_000
+export async function lockSlot(name: string, log: (s: string) => void): Promise<() => void> {
+  const start = Date.now(), deadline = start + 15 * 60_000
   let told = false
   while (Date.now() < deadline) {
-    const unlock = tryLockSlot(name)
+    const unlock = await tryLockSlot(name)
     if (unlock) return unlock
-    if (!told) { log(`[rt] 슬롯 ${name} 을 다른 rt 가 쓰는 중. 끝날 때까지 대기`); told = true }
-    await new Promise(r => setTimeout(r, 500))
+    if (!told && Date.now() - start > 1500) { log(`[rt] ${name} 에서 다른 작업이 진행 중. 끝날 때까지 대기`); told = true }
+    await sleep(300)
   }
-  throw new Error(`슬롯 ${name} 잠금 대기 시간 초과 (15분)`)
+  throw new Error(`${name} 의 다른 작업이 15분 동안 끝나지 않음`)
+}
+
+// ---------------- 사본 만들기 ----------------
+
+/**
+ * [프로젝트 폴더 확인]
+ * - 하위 폴더를 주면 위로 올라가며 프로젝트 폴더를 찾는다
+ * - 반환값: 실제 경로. 같은 프로젝트를 다른 표기로 열어도 같은 원본으로 본다
+ */
+export function projectRoot(path: string): string | undefined {
+  let dir = resolve(path)
+  if (!existsSync(dir)) return undefined
+  dir = realpathSync.native(dir)
+  while (!existsSync(join(dir, 'ProjectSettings', 'ProjectVersion.txt'))) {
+    if (dirname(dir) === dir) return undefined
+    dir = dirname(dir)
+  }
+  return dir
+}
+
+export function sameSource(slot: Slot, source: string): boolean {
+  return existsSync(slot.source) && realpathSync.native(slot.source) === source
 }
 
 /**
- * [슬롯 사본 만들기]
- * - 이미 있으면 그대로 쓴다 (다시 만들려면 down --rm)
- * - 원본과 같은 볼륨이어야 한다. 다른 볼륨이면 clone 이 아니라 전체 복사가 되어 수 GB 를 쓰므로 거부
+ * [슬롯 등록]
+ * - 복사하기 전에 확인할 것을 모두 확인하고 slot.json 부터 쓴다. 그래야 복사하는 동안에도 화면을 보여 줄 수 있다
+ * - 반환값: 새로 만들었으면 true. 확인하는 사이 다른 세션이 같은 이름으로 먼저 만들었으면 false
  */
-export function createSlot(sourcePath: string, name?: string): Slot {
-  const source = resolve(sourcePath)
+export async function registerSlot(source: string, name: string): Promise<boolean> {
+  if (process.platform !== 'darwin') throw new Error('unity-rt 는 macOS 에서만 동작함')
   const editorVersion = projectEditorVersion(source)
-  const slotName = name ?? basename(source)
-  const dir = slotDir(slotName)
-  const project = join(dir, 'project')
-
-  if (existsSync(join(dir, 'slot.json'))) {
-    const existing = loadSlot(slotName)
-    if (existing.source !== source) throw new Error(`슬롯 ${slotName} 은 다른 원본(${existing.source})의 사본`)
-    return existing
+  await editorAppPath(editorVersion)
+  const dir = slotDir(name)
+  mkdirSync(dir, { recursive: true })
+  if (statSync(source).dev !== statSync(dir).dev) {
+    rmSync(dir, { recursive: true })
+    throw new Error(`원본과 사본 폴더(${RT_HOME})가 다른 디스크에 있음. UNITY_RT_HOME 을 원본과 같은 디스크의 폴더로 지정`)
   }
-
-  mkdirSync(project, { recursive: true })
-  if (statSync(source).dev !== statSync(dir).dev)
-    throw new Error(`원본과 슬롯 폴더(${RT_HOME})가 다른 볼륨. UNITY_RT_HOME 을 원본과 같은 볼륨으로 지정`)
-
-  for (const d of CLONE_DIRS) {
-    if (!existsSync(join(source, d))) continue
-    execFileSync('cp', ['-c', '-R', join(source, d), join(project, d)])
-  }
-  for (const f of STALE_FILES) rmSync(join(project, f), { force: true })
-
-  const manifest = readFileSync(join(project, 'Packages', 'manifest.json'), 'utf8')
-  if (!manifest.includes('"com.unity.pipeline"')) {
-    const r = unity(['pipeline', 'install', '--project-path', project], 120_000)
-    if (!r.ok) throw new Error(`pipeline 설치 실패: ${(r.stderr || r.stdout).trim()}`)
-  }
-
-  const slot: Slot = { name: slotName, source, project, editorVersion }
-  overrideManifest(slot)
-  isolateProduct(slot)
-  saveSlot(slot)
-  return slot
+  const slot: Slot = { name, source, project: join(dir, 'project'), editorVersion, suffix: ` (rt ${name})`, created: false }
+  const unlock = await lockSlot(name, () => {})
+  try {
+    if (slotExists(name)) return false
+    writeAtomic(join(dir, 'slot.json'), JSON.stringify(slot, null, 2))
+    return true
+  } finally { unlock() }
 }
 
 /**
- * [우리가 띄운 프로세스인지]
- * - pid 재사용 대비: 명령줄에 marker(슬롯 경로, 뷰어 인자)가 있어야 우리 프로세스
+ * [사본 만들기]
+ * - 잠금 안에서 부른다. 이전에 중간에 끊긴 사본이 있으면 지우고 처음부터 만든다
+ * - 반환값: 사본 안에 남은 심볼릭 링크. 원본과 같은 파일을 가리키므로 고치면 원본이 바뀐다
  */
-export function isAlive(pid: number | undefined, marker: string): boolean {
-  if (!pid) return false
-  const r = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' })
-  return r.status === 0 && r.stdout.includes(marker)
+export async function createCopy(slot: Slot): Promise<string[]> {
+  // 앞선 rt 만 끊기고 복사는 계속 돌고 있을 수 있다
+  for (const pid of await findProcesses('cp -c -R -H ', slot.project)) terminate(pid)
+  rmSync(slot.project, { recursive: true, force: true })
+  mkdirSync(slot.project, { recursive: true })
+  for (const d of CLONE_DIRS) {
+    if (!existsSync(join(slot.source, d))) continue
+    // -H: Assets 등이 심볼릭 링크인 프로젝트에서 링크를 복사하면 사본에 쓰는 것이 모두 원본에 들어간다
+    const r = await run('cp', ['-c', '-R', '-H', join(slot.source, d), join(slot.project, d)])
+    if (!r.ok) throw new Error(`프로젝트 복사 실패 (${d}): ${r.stderr.trim().split('\n').slice(0, 5).join('\n')}`)
+  }
+  for (const f of STALE_FILES) rmSync(join(slot.project, f), { force: true })
+  const manifest = readFileSync(join(slot.project, 'Packages', 'manifest.json'), 'utf8')
+  if (!manifest.includes(`"${PIPELINE}"`)) {
+    const r = await unity(['pipeline', 'install', '--project-path', slot.project], 120_000)
+    if (!r.ok) throw new Error(`pipeline 패키지 설치 실패: ${cliError(r)}`)
+  }
+  await overrideManifest(slot)
+  isolateProduct(slot)
+  markSynced(slot)
+  updateSlot(slot.name, { created: true })
+  const links = await run('find', [join(slot.project, 'Assets'), join(slot.project, 'Packages'), '-type', 'l'])
+  return links.stdout.split('\n').filter(Boolean).map(l => l.slice(slot.project.length + 1))
 }
 
-export function viewerMarker(name: string): string {
-  return `rt.ts view ${name} --port`
-}
+// ---------------- 에디터 켜기, 끄기 ----------------
 
+const PIPELINE = 'com.unity.pipeline'
 const PIPELINE_CONFIG = 'UserSettings/Packages/com.unity.pipeline/EditorPipelineConfig.json'
 const PIPELINE_PORT_FILE = 'Library/Pipeline/.unity-pipeline-port'
 
@@ -148,107 +210,136 @@ const PIPELINE_PORT_FILE = 'Library/Pipeline/.unity-pipeline-port'
  *   (예: 사용자 에디터가 *:7800, 사본이 127.0.0.1:7800 을 열면 127.0.0.1:7800 접속이 사본으로 간다. 2026-12-18 실제 발생)
  * - 그래서 OS 가 준 임시 포트를 m_Port 로 지정한다. 다른 설정 값은 유지한다
  */
-async function pinPipelinePort(project: string): Promise<number> {
+async function pinPipelinePort(project: string): Promise<void> {
   const file = join(project, PIPELINE_CONFIG)
   const config = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}
   config.m_Port = await freePort()
   mkdirSync(dirname(file), { recursive: true })
   writeFileSync(file, JSON.stringify(config, null, 4))
-  return config.m_Port
 }
 
 /**
- * [사본 포트가 다른 프로세스의 포트를 가리지 않는지 확인]
- * - 사본 프로세스(에디터, 자손, 명령줄에 사본 경로가 든 프로세스)가 LISTEN 하는 모든 포트를 본다
- * - 같은 포트 번호를 사본 밖 프로세스도 열고 있으면 충돌
+ * [에디터 프로세스 시작]
+ * - 창 없는 batchmode, -quit 없이 상주. -nographics 는 쓰지 않는다 (카메라 렌더에서 에디터가 죽음, 실측)
+ * - -ignoreCompilerErrors: 컴파일 오류가 있어도 켠다. 없으면 바로 꺼져서 오류를 고친 뒤 반영할 곳이 없다
+ * - 준비를 기다리지 않는다
+ */
+export async function launchEditor(slot: Slot, version: string): Promise<Slot> {
+  // 원본의 Unity 버전을 올리면 반영할 때 ProjectVersion.txt 도 따라온다
+  slot = updateSlot(slot.name, { editorVersion: projectEditorVersion(slot.project) })
+  await overrideManifest(slot)
+  await upgradePipeline(slot)
+  isolateProduct(slot)
+  await installAgent(slot)
+  await pinPipelinePort(slot.project)
+  rmSync(join(slot.project, PIPELINE_PORT_FILE), { force: true })
+  const bin = editorBinary(await editorAppPath(slot.editorVersion))
+  const log = join(slotDir(slot.name), 'editor.log')
+  rmSync(log, { force: true })
+  const child = spawn(bin, ['-batchmode', '-ignoreCompilerErrors', '-projectPath', slot.project, '-logFile', log], { detached: true, stdio: 'ignore' })
+  child.unref()
+  clearImportPending(slot.name) // 켜질 때 바뀐 파일을 모두 읽는다
+  return updateSlot(slot.name, { editorPid: child.pid, editorRt: version, stopped: undefined, failed: undefined })
+}
+
+/**
+ * [Pipeline 서버가 준비됐는지]
+ * - 포트 파일의 pid 가 이번에 켠 에디터여야 한다
+ */
+export async function pipelineReady(slot: Slot): Promise<boolean> {
+  const file = join(slot.project, PIPELINE_PORT_FILE)
+  if (!existsSync(file)) return false
+  if ((JSON.parse(readFileSync(file, 'utf8')) as { pid: number }).pid !== slot.editorPid) return false
+  const r = await unity(['status', '--project-path', slot.project, '--format', 'json'], 15_000)
+  return r.ok && r.stdout.includes('"state": "ready"')
+}
+
+/**
+ * [에디터가 스스로 꺼진 이유]
+ * - editor.log 는 켤 때마다 지우므로 이번 실행의 내용만 있다
+ */
+export function editorExitReason(slot: Slot): { title: string, hint: string, detail: string } {
+  const file = join(slotDir(slot.name), 'editor.log')
+  const lines = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : []
+  const from = (re: RegExp, count: number) => { const i = lines.findIndex(l => re.test(l)); return i < 0 ? '' : lines.slice(i, i + count).join('\n').trim() }
+  // "Access token is unavailable" 같은 줄은 정상으로 켜질 때도 나온다 (실측). 끝나는 이유로 쓰는 문구만 본다
+  const license = from(/No valid Unity Editor license|Unity has not been activated/i, 3)
+  if (license) return { title: 'Unity 라이선스를 확인하지 못함', hint: 'Unity Hub 에서 로그인과 라이선스를 확인해 주세요', detail: license }
+  const packages = from(/An error occurred while resolving packages/i, 12)
+  if (packages) return { title: '패키지를 불러오지 못함', hint: '원본 프로젝트의 패키지 설정을 확인해 주세요', detail: packages }
+  const locked = from(/another Unity instance is running with this project open/i, 2)
+  if (locked) return { title: '이미 열려 있음', hint: '같은 사본을 연 Unity 를 닫아 주세요', detail: locked }
+  const crash = from(/Native Crash Reporting|Received signal SIG|Aborting batchmode due to/i, 5)
+  return { title: 'Unity 가 꺼짐', hint: '채팅에 아래 내용을 알려 주세요', detail: crash || lines.filter(l => l.trim()).slice(-8).join('\n') || `로그 없음: ${file}` }
+}
+
+/**
+ * [사본 포트가 다른 프로그램의 포트를 가리지 않는지 확인]
+ * - 사본 프로세스가 LISTEN 하는 모든 포트를 본다. 같은 번호를 사본 밖 프로세스도 열고 있으면 충돌
  *   (macOS 는 한쪽이 *:포트, 다른 쪽이 127.0.0.1:포트 이면 둘 다 열리고 127.0.0.1 접속이 한쪽으로만 간다)
  * - 양쪽 모두 * 인 포트는 Unity 에디터끼리 원래 같이 여는 포트(34999 등)라 제외
- * - Pipeline 포트 파일의 pid 가 사본 에디터인지도 확인
- * - 어기면 사본 에디터와 자손을 끄고 실패. 다른 프로그램 연결을 가리는 상태로 두지 않는다
- * - 반환값: 사본 Pipeline 포트
+ * - 에이전트 포트면 다른 포트로 옮긴다. 그 밖의 포트면 사본 에디터를 끄고 이유를 남긴다
  */
-export function verifySlotPorts(slot: Slot): number {
-  const info = JSON.parse(readFileSync(join(slot.project, PIPELINE_PORT_FILE), 'utf8')) as { pid: number, port: number }
-  const tree = processGroup(slot.editorPid, slot.project)
-  const all = listenSockets()
-  const problems: string[] = []
-  if (info.pid !== slot.editorPid) problems.push(`Pipeline 포트 파일 pid ${info.pid} 가 사본 에디터(${slot.editorPid})가 아님`)
+export async function verifySlotPorts(slot: Slot): Promise<void> {
+  const [tree, all] = await Promise.all([processGroup(slot.editorPid, slot.project), listenSockets()])
+  const clashes: Array<{ port: number, text: string }> = []
   for (const mine of all.filter(s => tree.includes(s.pid))) {
     for (const other of all) {
       if (tree.includes(other.pid) || other.port !== mine.port) continue
       if (mine.addr === '*' && other.addr === '*') continue
-      problems.push(`포트 ${mine.port}: 사본 pid ${mine.pid} (${mine.addr}), 다른 pid ${other.pid} (${other.addr})`)
+      clashes.push({ port: mine.port, text: `포트 ${mine.port}: 사본 pid ${mine.pid} (${mine.addr}), 다른 pid ${other.pid} (${other.addr})` })
     }
   }
-  if (problems.length === 0) return info.port
-  killGroup(tree)
-  throw new Error(`사본이 다른 프로그램의 포트와 충돌해 사본 에디터를 종료함\n${[...new Set(problems)].join('\n')}`)
-}
-
-function killGroup(pids: number[]): void {
-  for (const pid of pids) {
-    try { process.kill(pid, 'SIGTERM') } catch { /* 앞서 끝난 자식 */ }
-  }
+  if (clashes.length === 0) return
+  const own = agentPort(slot)
+  if (clashes.every(c => c.port === own)) return movePort(slot)
+  const detail = [...new Set(clashes.map(c => c.text))].join('\n')
+  await stopEditor(slot.name, '다른 프로그램과 포트가 겹쳐 껐어요.')
+  throw new Error(`다른 프로그램의 포트와 겹쳐 사본 에디터를 종료함 (다른 프로그램의 연결을 막지 않으려고)\n${detail}`)
 }
 
 /**
- * [슬롯 에디터 실행]
- * - 창 없는 batchmode, -quit 없이 상주. -nographics 는 쓰지 않는다 (카메라 렌더에서 에디터가 죽음, 실측)
- * - Pipeline 포트를 임시 포트로 고정하고, ready 후 포트 충돌을 확인한다
+ * [에디터 종료]
+ * - 잠금 안에서 부른다. 사본 에디터와 사본에서 실행된 자식 프로세스만 끈다
+ *   (에디터만 끄면 패키지가 띄운 자식이 남아 포트를 계속 잡는다. 실측: 180초)
+ * - 10초 안에 끝나지 않으면 강제 종료한다. 사본이라 저장할 것이 없다
  */
-export async function startEditor(slot: Slot): Promise<Slot> {
-  if (isAlive(slot.editorPid, slot.project)) {
-    verifySlotPorts(slot)
-    return slot
+export async function stopEditor(name: string, why: string): Promise<void> {
+  const slot = loadSlot(name)
+  for (const pid of await processGroup(slot.editorPid, slot.project)) terminate(pid)
+  for (let i = 0; i < 40; i++) {
+    const left = await processGroup(slot.editorPid, slot.project)
+    if (left.length === 0) break
+    if (i === 39) for (const pid of left) terminate(pid, 'SIGKILL')
+    await sleep(250)
   }
-  // 이 기능 전에 만든 사본도 에디터를 띄우기 전에 적용한다
-  overrideManifest(slot)
-  upgradePipeline(slot)
-  isolateProduct(slot)
-  const port = await pinPipelinePort(slot.project)
-  rmSync(join(slot.project, PIPELINE_PORT_FILE), { force: true })
-  const bin = editorBinary(editorAppPath(slot.editorVersion))
-  const log = join(slotDir(slot.name), 'editor.log')
-  const child = spawn(bin, ['-batchmode', '-projectPath', slot.project, '-logFile', log], { detached: true, stdio: 'ignore' })
-  child.unref()
-  slot.editorPid = child.pid
-  saveSlot(slot)
-
-  const r = unity(['status', '--until-ready', '--project-path', slot.project, '--format', 'json'], 600_000)
-  if (!r.ok) throw new Error(`에디터 준비 실패 (exit ${r.code}). 로그: ${log}\n${(r.stderr || r.stdout).trim()}`)
-  const actual = verifySlotPorts(slot)
-  // 지정한 포트를 읽지 않는 pipeline 버전이면 자동 배정 포트로 뜬다. 혼자 쓰는 것은 위에서 확인했으므로 알리기만 한다
-  if (actual !== port) console.log(`[rt] 주의: 이 pipeline 버전은 지정 포트(${port})를 쓰지 않고 ${actual} 을 씀`)
-  return slot
+  updateSlot(name, { editorPid: undefined, editorRt: undefined, starting: undefined, stopped: { at: Date.now(), why } })
 }
 
+// ---------------- 사본에서 바꾸는 것 ----------------
+
 const PROJECT_SETTINGS = 'ProjectSettings/ProjectSettings.asset'
-const PRODUCT_SUFFIX = ' (rt)'
 
 /**
  * [사본 로컬 데이터를 원본과 분리]
  * - 에디터의 PlayerPrefs(~/Library/Preferences/unity.<회사>.<제품>.plist)와 persistentDataPath 는
  *   회사 이름, 제품 이름으로 정해진다. 사본도 같은 이름이면 원본 에디터와 로그인 정보, 저장 파일을 같이 쓴다
- * - 원본 ProjectSettings.asset 의 productName 에 PRODUCT_SUFFIX 를 붙여 사본에 쓴다. 다른 줄은 원본 그대로
+ * - 원본 ProjectSettings.asset 의 productName 에 slot.suffix 를 붙여 사본에 쓴다. 다른 줄은 원본 그대로
  * - 반환값: 사본 파일을 바꿨으면 true
  */
 function isolateProduct(slot: Slot): boolean {
   const src = readFileSync(join(slot.source, PROJECT_SETTINGS), 'utf8')
   const m = src.match(/^(\s*productName: )(.*)$/m)
-  if (!m) throw new Error(`${PROJECT_SETTINGS} 에 productName 없음`)
+  if (!m) throw new Error(`${PROJECT_SETTINGS} 에 productName 없음. 에디터의 Asset Serialization 이 Force Text 인지 확인`)
   const value = m[2].trimEnd()
   const quoted = /^(['"]).*\1$/.test(value)
-  const isolated = quoted ? value.slice(0, -1) + PRODUCT_SUFFIX + value.slice(-1) : value + PRODUCT_SUFFIX
-  const text = src.replace(m[0], m[1] + isolated)
+  const isolated = quoted ? value.slice(0, -1) + slot.suffix + value.slice(-1) : value + slot.suffix
+  const text = src.replace(m[0], () => m[1] + isolated)
   const dst = join(slot.project, PROJECT_SETTINGS)
   if (existsSync(dst) && readFileSync(dst, 'utf8') === text) return false
   writeFileSync(dst, text)
   return true
 }
-
-// 원본 변경을 사본에 반영할 폴더. Library 는 사본 에디터 것이므로 가져오지 않는다
-const SYNC_DIRS = ['Assets', 'Packages', 'ProjectSettings']
-const PIPELINE = 'com.unity.pipeline'
 
 // 사본에서 빼는 패키지. batchmode 사본에 필요 없고, 다른 에디터의 포트를 가리는 프로세스를 띄운다
 // - com.unity.ai.assistant: relay 가 9001 부터 127.0.0.1 로만 빈 포트를 검사해, 다른 에디터가 *:포트 로 연 MCP 포트를 가린다 (2026-12-18 실측)
@@ -259,11 +350,11 @@ const SLOT_EXCLUDED_PACKAGES = ['com.unity.ai.assistant']
  * - 패키지의 asmdef 이름, rootNamespace, GUID 를 모아 원본 Assets 와 임베디드 패키지의 .cs, .asmdef, .asmref 에서 찾는다
  * - 쓰고 있으면 빼거나 바꿨을 때 사본 컴파일이 깨지므로 실패
  */
-function assertNotReferenced(slot: Slot, pkg: string): void {
+async function assertNotReferenced(slot: Slot, pkg: string): Promise<void> {
   const cache = join(slot.project, 'Library', 'PackageCache')
   const dir = existsSync(cache) ? readdirSync(cache).find(d => d.startsWith(`${pkg}@`)) : undefined
   if (!dir) return // 아직 받은 적 없는 패키지면 프로젝트가 컴파일에 쓰고 있을 수 없다
-  const asmdefs = execFileSync('find', [join(cache, dir), '-name', '*.asmdef'], { encoding: 'utf8' }).split('\n').filter(Boolean)
+  const asmdefs = (await run('find', [join(cache, dir), '-name', '*.asmdef'])).stdout.split('\n').filter(Boolean)
   const needles = new Set<string>()
   for (const f of asmdefs) {
     const d = JSON.parse(readFileSync(f, 'utf8')) as { name: string, rootNamespace?: string }
@@ -272,13 +363,12 @@ function assertNotReferenced(slot: Slot, pkg: string): void {
     const meta = existsSync(`${f}.meta`) ? readFileSync(`${f}.meta`, 'utf8').match(/^guid: (\w+)/m) : null
     if (meta) needles.add(`GUID:${meta[1]}`)
   }
+  if (needles.size === 0) return
   const roots = [join(slot.source, 'Assets'), ...readdirSync(join(slot.source, 'Packages'), { withFileTypes: true })
     .filter(e => e.isDirectory()).map(e => join(slot.source, 'Packages', e.name))]
-  const r = spawnSync('grep', ['-rlF', '--include=*.cs', '--include=*.asmdef', '--include=*.asmref',
-    ...[...needles].flatMap(n => ['-e', n]), ...roots], { encoding: 'utf8' })
+  const r = await run('grep', ['-rlF', '--include=*.cs', '--include=*.asmdef', '--include=*.asmref', ...[...needles].flatMap(n => ['-e', n]), ...roots])
   const hits = r.stdout.split('\n').filter(Boolean)
-  if (hits.length > 0)
-    throw new Error(`사본에서 ${pkg} 를 빼거나 바꿀 수 없음. 프로젝트가 사용 중: ${hits.slice(0, 5).join(', ')}`)
+  if (hits.length > 0) throw new Error(`사본에서 ${pkg} 를 빼거나 바꿀 수 없음. 프로젝트가 사용 중: ${hits.slice(0, 5).join(', ')}`)
 }
 
 // rt 가 쓰는 Unity CLI 명령 형식(script eval --timeout 초 단위, 포트 설정 파일)을 갖춘 최소 pipeline 버전
@@ -287,9 +377,7 @@ const PIPELINE_MIN = [1, 1, 0]
 function olderThan(version: string, min: number[]): boolean {
   const m = version.match(/^(\d+)\.(\d+)\.(\d+)/)
   if (!m) return false // git URL, 로컬 경로 등은 비교하지 않는다
-  for (let i = 0; i < 3; i++) {
-    if (Number(m[i + 1]) !== min[i]) return Number(m[i + 1]) < min[i]
-  }
+  for (let i = 0; i < 3; i++) if (Number(m[i + 1]) !== min[i]) return Number(m[i + 1]) < min[i]
   return false
 }
 
@@ -297,31 +385,36 @@ function olderThan(version: string, min: number[]): boolean {
  * [사본 pipeline 패키지 올리기]
  * - 원본에 옛 pipeline 이 있으면 사본도 그 버전을 쓴다. 0.7.0 은 script eval --timeout 을 ms 로 읽고 포트 설정 파일도 읽지 않는다 (실측)
  * - 사본에서만 최신으로 올린다. 프로젝트 코드가 pipeline 을 참조하면 올리면 깨질 수 있으므로 실패
- * - 에디터를 띄우기 전에 부른다
  */
-function upgradePipeline(slot: Slot): void {
+async function upgradePipeline(slot: Slot): Promise<void> {
   const manifest = JSON.parse(readFileSync(join(slot.project, 'Packages', 'manifest.json'), 'utf8'))
   const version: string | undefined = manifest.dependencies[PIPELINE]
   if (!version || !olderThan(version, PIPELINE_MIN)) return
-  assertNotReferenced(slot, PIPELINE)
-  const r = unity(['pipeline', 'upgrade', '--project-path', slot.project], 120_000)
-  if (!r.ok) throw new Error(`사본 pipeline 업그레이드 실패 (${version}): ${(r.stderr || r.stdout).trim()}`)
-  console.log(`[rt] 사본 pipeline ${version} -> 최신 (원본은 그대로)`)
+  await assertNotReferenced(slot, PIPELINE)
+  const r = await unity(['pipeline', 'upgrade', '--project-path', slot.project], 120_000)
+  if (!r.ok) throw new Error(`사본의 pipeline 패키지 업그레이드 실패 (${version}): ${cliError(r)}`)
 }
 
 /**
  * [사본 manifest 만들기]
  * - 원본 manifest 에 사본의 pipeline 항목을 더하고 SLOT_EXCLUDED_PACKAGES 를 뺀다
+ * - 프로젝트 밖을 가리키는 상대 경로 패키지(file:../...)는 원본 기준 절대 경로로 바꾼다. 사본에서는 없는 폴더가 된다
  * - 반환값: 사본 파일을 바꿨으면 true
  */
-function overrideManifest(slot: Slot): boolean {
+async function overrideManifest(slot: Slot): Promise<boolean> {
   const slotPath = join(slot.project, 'Packages', 'manifest.json')
   const current = JSON.parse(readFileSync(slotPath, 'utf8'))
   const merged = JSON.parse(readFileSync(join(slot.source, 'Packages', 'manifest.json'), 'utf8'))
   merged.dependencies[PIPELINE] = current.dependencies[PIPELINE]
+  const packages = join(slot.source, 'Packages')
+  for (const [pkg, value] of Object.entries(merged.dependencies as Record<string, string>)) {
+    if (!value.startsWith('file:')) continue
+    const target = resolve(packages, value.slice(5))
+    if (!target.startsWith(`${packages}/`)) merged.dependencies[pkg] = `file:${target}`
+  }
   for (const pkg of SLOT_EXCLUDED_PACKAGES) {
     if (!(pkg in merged.dependencies)) continue
-    assertNotReferenced(slot, pkg)
+    await assertNotReferenced(slot, pkg)
     delete merged.dependencies[pkg]
   }
   const text = JSON.stringify(merged, null, 2) + '\n'
@@ -330,51 +423,139 @@ function overrideManifest(slot: Slot): boolean {
   return true
 }
 
-/**
- * [원본 변경을 사본에 반영]
- * - rsync -a 로 바뀐 파일만 복사한다. 수정 시각을 그대로 옮겨야 Unity 가 바뀐 파일만 다시 임포트한다
- * - --delete 라서 사본에만 있는 파일(임시 테스트 코드 등)은 지워진다
- * - manifest.json 은 원본 내용에 사본의 pipeline 항목만 더해 쓴다. 통째로 덮으면 pipeline 이 빠져 CLI 연결이 끊긴다
- * - packages-lock.json 은 사본 에디터가 다시 만든다
- * - 반환값: 바뀐 파일 경로 목록 (사본 기준 상대 경로)
- */
-export function syncSlot(slot: Slot): string[] {
-  const changed: string[] = []
-  for (const d of SYNC_DIRS) {
-    if (!existsSync(join(slot.source, d))) continue
-    // .meta 는 지우지 않는다. 원본 에디터가 아직 안 만든 .meta 를 사본 에디터가 만들었을 수 있고, 지우면 매번 다시 임포트한다
-    // 자산이 지워져 남은 .meta 는 Unity 가 refresh 때 지운다
-    const args = ['-a', '--delete', '--filter', 'P *.meta', '--itemize-changes']
-    if (d === 'Packages') args.push('--exclude', '/manifest.json', '--exclude', '/packages-lock.json')
-    if (d === 'ProjectSettings') args.push('--exclude', '/ProjectSettings.asset')
-    const out = execFileSync('rsync', [...args, `${join(slot.source, d)}/`, `${join(slot.project, d)}/`], { encoding: 'utf8' })
-    for (const line of out.split('\n')) {
-      // itemize 형식: "<변경 플래그> <경로>". 디렉터리 시각만 바뀐 줄(.d)은 뺀다
-      const m = line.match(/^(\S+)\s+(.+)$/)
-      if (m && !m[1].startsWith('.d')) changed.push(join(d, m[2]))
-    }
-  }
+// ---------------- 원본 변경 반영 ----------------
 
-  if (overrideManifest(slot)) changed.push('Packages/manifest.json')
-  if (isolateProduct(slot)) changed.push(PROJECT_SETTINGS)
-  return changed
+// 원본 변경을 사본에 반영할 폴더. Library 는 사본 에디터 것이므로 가져오지 않는다
+const SYNC_DIRS = ['Assets', 'Packages', 'ProjectSettings']
+// 마지막으로 원본과 맞춘 시각. 이보다 나중에 바뀐 사본 파일은 사본에서 직접 고친 것이다
+const SYNCED_FILE = 'synced'
+// sync --keep 으로 남긴 사본 수정 파일 목록
+const KEPT_FILE = 'kept.json'
+
+// 사본에 복사했지만 에디터가 아직 읽지 않은 파일이 있을 수 있음. 반영이 중간에 끊겨도 다음 sync 가 이어서 처리한다
+const IMPORT_FILE = 'import-pending'
+
+export function importPending(name: string): boolean {
+  return existsSync(join(slotDir(name), IMPORT_FILE))
+}
+
+export function clearImportPending(name: string): void {
+  rmSync(join(slotDir(name), IMPORT_FILE), { force: true })
+}
+
+function markSynced(slot: Slot): void {
+  writeFileSync(join(slotDir(slot.name), SYNCED_FILE), '')
+}
+
+function keptFiles(slot: Slot): string[] {
+  const file = join(slotDir(slot.name), KEPT_FILE)
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as string[] : []
+}
+
+type Change = { path: string, kind: 'copy' | 'delete' }
+
+/**
+ * [rsync 출력 해석]
+ * - itemize 형식: "<변경 플래그> <경로>", 삭제는 "*deleting <경로>"
+ * - 폴더, 속성만 바뀐 줄(.f)과 경고 줄은 뺀다
+ */
+export function parseRsync(output: string): Change[] {
+  const changes: Change[] = []
+  for (const line of output.split('\n')) {
+    const del = line.match(/^\*deleting\s+(.+)$/)
+    if (del) { if (!del[1].endsWith('/')) changes.push({ path: del[1], kind: 'delete' }); continue }
+    const m = line.match(/^[<>ch][fL]\S*\s+(.+)$/)
+    if (m) changes.push({ path: m[1], kind: 'copy' })
+  }
+  return changes
+}
+
+// rsync filter 에서 특수 문자로 읽히는 글자를 막는다
+const escapeRsync = (path: string) => path.replace(/[[\]*?\\]/g, '\\$&')
+
+async function rsync(slot: Slot, dir: string, dryRun: boolean, keep: string[]): Promise<Change[]> {
+  // .meta 는 지우지 않는다. 원본 에디터가 아직 안 만든 .meta 를 사본 에디터가 만들었을 수 있고, 지우면 매번 다시 임포트한다
+  // 자산이 지워져 남은 .meta 는 Unity 가 refresh 때 지운다
+  // -8: 없으면 한글 파일 이름의 일부 바이트를 \#234 처럼 바꿔 출력해 경로를 알 수 없다 (macOS 기본 rsync, 실측)
+  // -a 에서 소유자, 그룹은 뺀다. 사본 폴더의 그룹이 다르면 모든 파일이 바뀐 것으로 나온다 (실측)
+  const args = ['-rlpt', '-8', '--filter', 'P *.meta', '--itemize-changes']
+  // ProjectSettings 에는 사본 에디터가 스스로 만드는 파일이 있다. 지우면 만들고 지우기를 되풀이한다
+  if (dir !== 'ProjectSettings') args.push('--delete')
+  if (dryRun) args.push('-n')
+  if (dir === 'Packages') args.push('--exclude', '/manifest.json', '--exclude', '/packages-lock.json', '--exclude', `/${AGENT_PACKAGE}`)
+  if (dir === 'ProjectSettings') args.push('--exclude', '/ProjectSettings.asset')
+  for (const k of keep) if (k.startsWith(`${dir}/`)) args.push('--exclude', escapeRsync(k.slice(dir.length)))
+  const r = await run('rsync', [...args, `${join(slot.source, dir)}/`, `${join(slot.project, dir)}/`])
+  if (!r.ok) throw new Error(`원본 변경 반영 실패 (${dir}): ${r.stderr.trim().split('\n').slice(0, 5).join('\n')}`)
+  return parseRsync(r.stdout).map(c => ({ ...c, path: join(dir, c.path) }))
+}
+
+export type SyncResult = {
+  // 원본에서 바뀌어 반영한 파일
+  changed: string[]
+  // 사본에서 바뀌었던 것을 되돌린 파일, 그대로 둔 파일
+  reverted: string[], kept: string[], backup?: string
+  // 사본 에디터가 다시 읽어야 하는 모든 파일
+  touched: string[]
 }
 
 /**
- * [슬롯 에디터 종료, 사본 삭제]
- * - 뷰어, 사본 에디터, 사본에서 실행된 자식 프로세스만 종료한다
+ * [사본에서 바뀐 파일]
+ * - 원본과 다르면서, 마지막 반영 뒤에 바뀌었거나 지난번에 남기기로 한 파일
+ * - .meta 는 뺀다. Unity 가 스스로 만든다
+ * - 내용이 원본과 같으면 뺀다. 패키지가 같은 내용으로 다시 만드는 파일이 있다 (Firebase 의 google-services.xml 등).
+ *   시각을 원본에 맞춰 두면 다음 비교에도, 반영할 때도 나오지 않는다
  */
-export function stopSlot(name: string, remove: boolean): void {
-  const slot = loadSlot(name)
-  // 에디터만 끄면 패키지가 띄운 자식(relay 등)이 고아로 남아 포트를 계속 잡는다 (실측: 180초)
-  killGroup(processGroup(slot.editorPid, slot.project))
-  const viewer = isAlive(slot.viewerPid, viewerMarker(name)) ? slot.viewerPid : undefined
-  slot.editorPid = undefined
-  slot.agentPort = undefined
-  slot.viewerPid = undefined
-  for (const d of [LIFE_DIRS.owners, LIFE_DIRS.waits]) rmSync(join(slotDir(name), d), { recursive: true, force: true })
-  if (remove) rmSync(slotDir(name), { recursive: true, force: true })
-  else saveSlot(slot)
-  // 뷰어가 이 함수를 부른 경우 뷰어는 잠금을 푼 뒤 스스로 끝난다
-  if (viewer && viewer !== process.pid) process.kill(viewer, 'SIGTERM')
+async function changedInCopy(slot: Slot): Promise<string[]> {
+  const stamp = join(slotDir(slot.name), SYNCED_FILE)
+  // 0.1.7 이하로 만든 사본은 반영한 시각을 모른다. 사본을 만든 뒤에 바뀐 것을 모두 보관한다
+  const since = existsSync(stamp) ? statSync(stamp).mtimeMs : statSync(slot.project).birthtimeMs, kept = new Set(keptFiles(slot))
+  const diff = (await Promise.all(SYNC_DIRS.map(d => rsync(slot, d, true, [])))).flat()
+  return diff.map(c => c.path).filter(p => {
+    if (p.endsWith('.meta')) return false
+    const file = join(slot.project, p), original = join(slot.source, p)
+    if (!existsSync(file) || !(kept.has(p) || statSync(file).mtimeMs > since)) return false
+    if (!existsSync(original) || statSync(file).size !== statSync(original).size || !readFileSync(file).equals(readFileSync(original))) return true
+    utimesSync(file, statSync(original).atime, statSync(original).mtime)
+    return false
+  })
+}
+
+// ProjectSettings 는 Unity 가 스스로 다시 저장하는 일이 많아 사람이 고친 것으로 알리지 않는다
+const isEdit = (path: string) => !path.startsWith('ProjectSettings/')
+
+export async function copyEdits(slot: Slot): Promise<string[]> {
+  return (await changedInCopy(slot)).filter(isEdit)
+}
+
+/**
+ * [원본 변경을 사본에 반영]
+ * - rsync 로 바뀐 파일만 복사한다. 수정 시각을 그대로 옮겨야 Unity 가 바뀐 파일만 다시 임포트한다
+ * - 사본에서 직접 고친 파일은 원본으로 되돌리고, 고친 내용은 슬롯 폴더의 edits/ 에 남긴다. keep 이면 되돌리지 않는다
+ * - manifest.json 은 원본 내용에 사본의 pipeline 항목만 더해 쓴다. 통째로 덮으면 pipeline 이 빠져 CLI 연결이 끊긴다
+ * - packages-lock.json 은 사본 에디터가 다시 만든다
+ */
+export async function syncSlot(slot: Slot, keep: boolean): Promise<SyncResult> {
+  const inCopy = await changedInCopy(slot)
+  const edits = inCopy.filter(isEdit)
+  const dir = slotDir(slot.name)
+  let backup: string | undefined
+  if (edits.length > 0 && !keep) {
+    backup = join(dir, 'edits', new Date().toISOString().replace(/[:.]/g, '-'))
+    for (const p of edits) {
+      mkdirSync(dirname(join(backup, p)), { recursive: true })
+      await run('cp', ['-c', join(slot.project, p), join(backup, p)])
+    }
+    // 최근 10번 것만 남긴다
+    for (const old of readdirSync(join(dir, 'edits')).sort().slice(0, -10)) rmSync(join(dir, 'edits', old), { recursive: true })
+  }
+  const kept = keep ? edits : []
+  writeFileSync(join(dir, IMPORT_FILE), '')
+  const written: string[] = []
+  for (const d of SYNC_DIRS) written.push(...(await rsync(slot, d, false, kept)).map(c => c.path))
+  if (await overrideManifest(slot)) written.push('Packages/manifest.json')
+  if (isolateProduct(slot)) written.push(PROJECT_SETTINGS)
+  writeAtomic(join(dir, KEPT_FILE), JSON.stringify(kept))
+  markSynced(slot)
+  return { changed: written.filter(p => !inCopy.includes(p)), reverted: keep ? [] : edits, kept, backup, touched: [...written, ...kept] }
 }
