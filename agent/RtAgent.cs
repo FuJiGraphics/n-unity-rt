@@ -53,6 +53,8 @@ namespace UnityRt
         const int CommandWaitMs = 1000;
         // 마지막으로 게임을 시작한 시각. SessionState 는 도메인 리로드 뒤에도 남고 에디터를 끄면 사라진다
         const string PlayedAtKey = "unity-rt.playedAt";
+        // 이번에 켠 뒤 소리를 이미 껐는지
+        const string MutedKey = "unity-rt.muted";
 
         static readonly Stopwatch Clock = Stopwatch.StartNew();
         // 도메인 리로드마다 바뀐다. 새 코드가 올라왔는지 구분하는 값
@@ -115,6 +117,10 @@ namespace UnityRt
                 GameScreen.SetSize(_config.width > 0 && _config.height > 0 ? new Vector2Int(_config.width, _config.height) : GameScreen.DefaultSize());
             }
             catch (Exception e) when (e is MissingMemberException || e is ArgumentException) { _screenError = e.Message; }
+
+            // 창이 없어 어디서 나는 소리인지 알 수 없으므로 끈 채로 시작한다. 재생 상태와 음량 값은 그대로라 게임 동작은 바뀌지 않는다
+            // 값은 게임 시작, 컴파일 뒤에도 남고 에디터를 끄면 사라진다 (실측). 켤 때 한 번만 꺼야 그 뒤에 켠 소리가 유지된다
+            if (!SessionState.GetBool(MutedKey, false)) { SessionState.SetBool(MutedKey, true); EditorUtility.audioMasterMute = true; }
 
             _lastRequestTicks = _lastTickTicks = Clock.Elapsed.Ticks;
             TakeSnapshot();
@@ -300,6 +306,7 @@ namespace UnityRt
                 ",\"frame\":" + Time.frameCount +
                 ",\"scene\":" + Json(SceneManager.GetActiveScene().path) +
                 ",\"cameras\":" + Camera.allCamerasCount +
+                ",\"muted\":" + Json(EditorUtility.audioMasterMute) +
                 ",\"width\":" + GameScreen.Size.x +
                 ",\"height\":" + GameScreen.Size.y +
                 ",\"screenError\":" + Json(_screenError);
@@ -634,6 +641,8 @@ namespace UnityRt
                     case "POST /pause": Respond(ctx, 200, Send("pause", () => { EditorApplication.isPaused = true; return null; })); return;
                     case "POST /resume": Respond(ctx, 200, Send("resume", () => { EditorApplication.isPaused = false; return null; })); return;
                     case "POST /step": Respond(ctx, 200, Send("step", Step)); return;
+                    case "POST /mute": Respond(ctx, 200, Send("mute", () => { EditorUtility.audioMasterMute = true; return null; })); return;
+                    case "POST /unmute": Respond(ctx, 200, Send("unmute", () => { EditorUtility.audioMasterMute = false; return null; })); return;
                     case "POST /resolve": Respond(ctx, 200, Send("resolve", Resolve)); return;
                     case "POST /refresh": Respond(ctx, 200, Send("refresh", Refresh)); return;
                     case "POST /size": int width = int.Parse(q["width"]), height = int.Parse(q["height"]); Respond(ctx, 200, Send("size " + width + "x" + height, () => Resize(width, height))); return;

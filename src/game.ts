@@ -105,6 +105,12 @@ export async function step(slot: Slot, count: number): Promise<AgentState> {
   return s
 }
 
+export async function mute(slot: Slot, muted: boolean): Promise<AgentState> {
+  await waitState(slot, '응답 대기', 60_000, () => true)
+  await tell(slot, muted ? 'mute' : 'unmute')
+  return waitState(slot, muted ? '소리 끄기' : '소리 켜기', 60_000, s => s.muted === muted)
+}
+
 // ---------------- eval, 조건 대기, 화면 저장 ----------------
 
 /**

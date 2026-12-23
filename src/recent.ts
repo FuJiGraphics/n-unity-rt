@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { writeAtomic } from './files.ts'
 import { slotDir } from './slot.ts'
 
-export type Kind = 'open' | 'play' | 'stop' | 'pause' | 'resume' | 'step' | 'sync' | 'wait' | 'other'
+export type Kind = 'open' | 'play' | 'stop' | 'pause' | 'resume' | 'step' | 'mute' | 'unmute' | 'sync' | 'wait' | 'other'
 export type Entry = { id: string, at: number, who: 'ai' | 'user', kind: Kind, text: string, pid: number, end?: number, failed?: boolean }
 type Line = Entry | { id: string, end: number, failed?: boolean, text?: string }
 

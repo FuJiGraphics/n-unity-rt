@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } 
 import { spawn } from 'node:child_process'
 import { dirname, extname, join, resolve } from 'node:path'
 import { askAgent } from '../src/agent.ts'
-import { CompileError, describe, evalCode, pause, play, requireCli, resize, shot, step, stop, syncRunning, waitCalm, waitCondition } from '../src/game.ts'
+import { CompileError, describe, evalCode, mute, pause, play, requireCli, resize, shot, step, stop, syncRunning, waitCalm, waitCondition } from '../src/game.ts'
 import { ensureSlot, IDLE_MS, isOpening, liveOwners, markBusy, offerViewer, usedByOthers, viewerUrl } from '../src/life.ts'
 import { begin, type Kind } from '../src/recent.ts'
 import { baseName, checkName, copyEdits, EDITS, editsHint, lastUsed, loadSlot, lockSlot, markUsed, notFolderAbove, projectRoot, registerSlot, sameSource, type Slot, slotDir, slotExists, slotNames, stopEditor, type SyncResult, syncSlot, updateSlot } from '../src/slot.ts'
@@ -26,6 +26,7 @@ const USAGE = `사용법: unity-rt <명령> [슬롯] [인자]
   play [--scene 경로] [--until '식']   게임 시작. 실행될 때까지 대기 (--until: C# 식이 참이 될 때까지 더 대기)
   stop, pause, resume, step [횟수]     정지, 일시정지, 계속, 다음 프레임
   size 1080x1920 | auto                게임 해상도
+  mute, unmute                         게임 소리 끄기, 켜기. 처음에는 꺼져 있음
 
 확인
   screenshot [파일.png]                UI 를 포함한 게임 화면 저장
@@ -46,7 +47,7 @@ const OPTIONS: Record<string, { values?: string[], flags?: string[], args: [min:
   status: { flags: ['json'], args: [0, 0] }, list: { args: [0, 0] },
   play: { values: ['scene', 'until', 'timeout'], args: [0, 0] },
   stop: { args: [0, 0] }, pause: { args: [0, 0] }, resume: { args: [0, 0] }, step: { args: [0, 1] },
-  size: { args: [1, 1] },
+  size: { args: [1, 1] }, mute: { args: [0, 0] }, unmute: { args: [0, 0] },
   screenshot: { args: [0, 1] },
   logs: { values: ['level', 'grep', 'tail'], flags: ['since-play', 'full'], args: [0, 0] },
   eval: { values: ['file', 'timeout'], args: [0, 1] },
@@ -62,7 +63,7 @@ const SIMILAR: Record<string, string> = {
   delete: 'close', remove: 'close', rm: 'close', prune: 'clean', clear: 'clean', cleanup: 'clean',
   reboot: 'restart', relaunch: 'restart', run: 'play', continue: 'resume', unpause: 'resume', next: 'step', frame: 'step',
   shot: 'screenshot', capture: 'screenshot', log: 'logs', console: 'logs', exec: 'eval', execute: 'eval',
-  reload: 'sync', refresh: 'sync', update: 'sync', compile: 'sync', resize: 'size', resolution: 'size', ls: 'list', info: 'status',
+  silence: 'mute', sound: 'unmute', reload: 'sync', refresh: 'sync', update: 'sync', compile: 'sync', resize: 'size', resolution: 'size', ls: 'list', info: 'status',
 }
 
 const out = (s: string) => console.log(s)
@@ -429,6 +430,8 @@ const CONTROL: Record<string, { text: string, run: (slot: Slot, p: Parsed) => Re
     if (!Number.isInteger(n) || n < 1 || n > 1000) throw new Error('횟수는 1 에서 1000 사이의 정수')
     return step(s, n)
   } },
+  mute: { text: '소리 끄기', run: s => mute(s, true) },
+  unmute: { text: '소리 켜기', run: s => mute(s, false) },
 }
 
 async function main(): Promise<void> {

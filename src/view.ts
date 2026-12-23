@@ -86,6 +86,7 @@ export async function stopViewer(slot: Slot): Promise<void> {
 const ACTIONS: Record<string, { kind: Kind, text: string }> = {
   play: { kind: 'play', text: '게임 시작' }, stop: { kind: 'stop', text: '게임 정지' }, pause: { kind: 'pause', text: '일시정지' },
   resume: { kind: 'resume', text: '계속' }, step: { kind: 'step', text: '다음 프레임' },
+  mute: { kind: 'mute', text: '소리 끄기' }, unmute: { kind: 'unmute', text: '소리 켜기' },
 }
 // 페이지는 0.5초마다 상태를 묻는다. 가려진 탭은 브라우저가 1분에 한 번까지 늦춘다
 const VISIBLE_MS = 5000, TAB_MS = 90_000
@@ -194,7 +195,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
       now: Date.now(), ...verdict, since,
       usualMs: slot.lastStartMs, screen: hadFrame, notice,
       canWake: (verdict.phase === 'off' || verdict.phase === 'failed') && !editorAlive && !closing,
-      game: s && { playing: s.isPlaying, paused: s.isPaused, frame: s.frame, cameras: s.cameras, screenError: s.screenError, width: s.width, height: s.height },
+      game: s && { playing: s.isPlaying, paused: s.isPaused, frame: s.frame, cameras: s.cameras, muted: s.muted, screenError: s.screenError, width: s.width, height: s.height },
       recent: summarize(recent, running, 12),
     }
   }

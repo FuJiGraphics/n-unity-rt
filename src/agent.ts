@@ -88,6 +88,8 @@ export type AgentState = {
   // 마지막으로 게임을 시작한 시각 (ms). 이번에 켠 뒤 시작한 적이 없으면 0
   playedAt: number
   frame: number, scene: string, cameras: number, width: number, height: number
+  // 게임 소리를 껐는지. 켤 때 끈다
+  muted: boolean
   screenError: string | null, commandError: string | null
   tickAgeMs: number, shownFrame: number, streams: number
 }

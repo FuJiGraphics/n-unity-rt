@@ -26,6 +26,8 @@
   #stage { flex: 0 1 auto; min-height: 0; width: 100%; aspect-ratio: var(--ratio, 16 / 9); background: var(--stage); display: flex; }
   #stage img { width: 100%; height: 100%; min-height: 0; object-fit: contain; display: block; transition: opacity .2s; }
   main[data-image=dim] #stage img { opacity: .4; }
+  /* 가려진 동안에는 스트림을 끊는다. 다시 보일 때 깨진 이미지 아이콘이 나오지 않게 한다 */
+  #stage img:not([src]) { visibility: hidden; }
 
   #panel { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 12px 16px; }
   #status { flex: 1 1 150px; min-width: 0; display: grid; grid-template-columns: 22px 1fr; column-gap: 10px; align-items: start; }
@@ -39,12 +41,14 @@
   #more summary { color: var(--accent); cursor: pointer; }
   #more pre { margin: 6px 0 0; padding: 8px 10px; max-height: 30dvh; overflow: auto; border-radius: 6px; background: var(--stage); font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; text-align: left; }
 
-  /* 칸 3개 고정. 다음 프레임이 없을 때는 첫 버튼이 두 칸을 쓴다. 일시정지와 계속, 정지의 자리가 바뀌지 않는다 */
-  #controls { flex: none; display: grid; grid-template-columns: 72px 96px 60px; gap: 8px; }
+  /* 칸 3개 고정. 다음 프레임이 없을 때는 첫 버튼이 두 칸을 쓴다. 일시정지와 계속, 정지의 자리가 바뀌지 않는다. 소리 버튼은 맨 뒤에 한 칸을 더한다 */
+  #controls { flex: none; display: grid; grid-template-columns: 72px 96px 60px; grid-auto-flow: column; grid-auto-columns: 40px; gap: 8px; }
   #controls[aria-busy=true] { opacity: .5; }
   #controls[data-count="1"] { grid-template-columns: 96px; }
   #controls[data-count="2"] #toggle { grid-column: span 2; }
   button { height: 40px; padding: 0 6px; border-radius: 8px; border: 1px solid var(--line); background: var(--btn); color: var(--text); font: inherit; font-weight: 550; white-space: nowrap; cursor: pointer; }
+  #sound { display: grid; place-items: center; padding: 0; }
+  #sound svg { width: 20px; height: 20px; }
   button:hover { border-color: var(--sub); }
   button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
   button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -66,7 +70,7 @@
   main[data-image=none] #recent { flex: none; height: 34px; }
 
   main[data-image=none] h1 { max-width: 100%; justify-content: center; }
-  @media (max-width: 479px) {
+  @media (max-width: 499px) {
     main:not([data-image=none]) #controls { flex: 1 1 100%; grid-template-columns: 1fr 1fr 1fr; }
     main:not([data-image=none]) #controls[data-count="1"] { grid-template-columns: 1fr; }
   }
@@ -89,6 +93,7 @@
       <button id="toggle" class="primary"></button>
       <button id="step" title="오른쪽 화살표 키" aria-keyshortcuts="ArrowRight">다음 프레임</button>
       <button id="stop">정지</button>
+      <button id="sound"></button>
     </div>
   </section>
   <ol id="recent" aria-label="최근 작업"></ol>
@@ -104,6 +109,8 @@ const ICONS = {
   off: svg('<path d="M12 4v7M7 6.8a7.5 7.5 0 1 0 10 0"/>'),
   bad: svg('<path d="M12 4 21 19.5H3z"/><path d="M12 10v4M12 16.8v.1"/>'),
 }
+const SPEAKER = '<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z" fill="currentColor" stroke-width="1.6"/>'
+const SOUND = { mute: svg(`${SPEAKER}<path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.8 7.8 0 0 1 0 11" stroke-width="2"/>`), unmute: svg(`${SPEAKER}<path d="m16 9.5 5 5M21 9.5l-5 5" stroke-width="2"/>`) }
 
 // 이 페이지를 준 서버의 버전. 서버가 새 버전으로 바뀌면 페이지도 새로 받는다
 const VERSION = '__VERSION__'
@@ -166,7 +173,7 @@ function describe(s) {
 }
 
 const PENDING = { play: '시작하는 중', stop: '정지하는 중', wake: '여는 중' }
-const LABEL = { play: '시작', pause: '일시정지', resume: '계속', wake: '다시 켜기' }
+const LABEL = { play: '시작', pause: '일시정지', resume: '계속', wake: '다시 켜기', mute: '소리 끄기', unmute: '소리 켜기' }
 let keepFocus = false
 let recentKey = ''
 function render() {
@@ -202,6 +209,10 @@ function render() {
   $('toggle').title = act === 'pause' || act === 'resume' ? '스페이스 키' : ''
   $('step').hidden = act !== 'resume'
   $('stop').hidden = act !== 'pause' && act !== 'resume'
+  // 그림은 지금 상태, 이름은 누르면 하는 일
+  $('sound').hidden = !act || act === 'wake'
+  const sound = status?.game?.muted ? 'unmute' : 'mute'
+  if ($('sound').dataset.act !== sound) { $('sound').dataset.act = sound; $('sound').innerHTML = SOUND[sound]; $('sound').title = $('sound').ariaLabel = LABEL[sound] }
   if (keepFocus && act) { if (!$('controls').contains(document.activeElement)) $('toggle').focus({ preventScroll: true }); keepFocus = false }
 
   const items = status?.recent ?? []
@@ -310,6 +321,7 @@ async function send(act) {
 $('toggle').onclick = () => send($('toggle').dataset.act)
 $('step').onclick = () => send('step')
 $('stop').onclick = () => send('stop')
+$('sound').onclick = () => send($('sound').dataset.act)
 addEventListener('keydown', e => {
   // 버튼에 포커스가 있으면 스페이스는 그 버튼을 누른다
   if (e.metaKey || e.ctrlKey || e.altKey || (e.key === ' ' && e.target.closest?.('button, summary'))) return
