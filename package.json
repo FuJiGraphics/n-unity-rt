@@ -1,6 +1,6 @@
 {
   "name": "unity-rt",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "AI 와 사람이 함께 보는 Unity 런타임 디버깅 도구",
   "type": "module",
   "bin": { "unity-rt": "bin/unity-rt" },
