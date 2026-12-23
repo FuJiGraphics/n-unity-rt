@@ -5,11 +5,11 @@ import type { AgentState } from '../src/agent.ts'
 import { decide, type Inputs } from '../src/phase.ts'
 import type { Slot } from '../src/slot.ts'
 
-const slot: Slot = { name: 's', source: '/a', project: '/b', editorVersion: '6000.3.1f1', suffix: '', created: true, editorPid: 1 }
+const slot: Slot = { name: 's', source: '/a', project: '/b', editorVersion: '6000.3.1f1', created: true, editorPid: 1 }
 const state = (o: Partial<AgentState> = {}): AgentState => ({
   slot: 's', pid: 1, instance: 'i', unity: '', isPlaying: false, willPlay: false, isPaused: false, isCompiling: false, isUpdating: false,
   isResolving: false, resolveError: null, refreshes: 0, refreshCompiling: false, compileFailed: false, compileErrors: [], activity: 'loaded', activityAgeMs: 9999,
-  playedAt: 0, frame: 1, scene: '', cameras: 1, muted: true, width: 1, height: 1, screenError: null, commandError: null, tickAgeMs: 10, shownFrame: 1, streams: 0, ...o,
+  playedAt: 0, frame: 1, scene: '', cameras: 1, muted: true, width: 1, height: 1, screenError: null, commandError: null, deviceIdError: null, tickAgeMs: 10, shownFrame: 1, streams: 0, ...o,
 })
 const input = (o: Partial<Inputs> = {}): Inputs => ({ slot, editorAlive: true, starterAlive: false, reply: { kind: 'ok', state: state() }, last: state(), syncing: false, wantPlay: false, wantStop: false, refusedMs: 0, ...o })
 const ok = (o: Partial<AgentState>) => ({ kind: 'ok' as const, state: state(o) })

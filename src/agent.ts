@@ -13,6 +13,8 @@ export const AGENT_PACKAGE = 'com.fujigraphics.unity-rt-agent'
 export const AGENT_CONFIG = 'Library/unity-rt.json'
 
 const AGENT_DLL = 'UnityRt.Editor.dll'
+// 사본의 기기 ID 를 바꾸는 라이브러리 (agent/device_id.c). 에이전트가 Library 에서 불러온다
+const DEVICE_ID = 'device-id.dylib'
 const SOURCES = readdirSync(join(ROOT, 'agent')).filter(f => f.endsWith('.cs')).sort().map(f => join(ROOT, 'agent', f))
 
 /**
@@ -42,8 +44,10 @@ async function buildAgent(editorVersion: string): Promise<string> {
   const r = await run(dotnet, [csc, '-nologo', '-noconfig', '-nostdlib', '-target:library', '-optimize', '-langversion:9',
     '-nowarn:0649', `-out:${join(tmp, AGENT_DLL)}`, ...refs.map(f => `-r:${f}`), ...SOURCES])
   if (!r.ok) throw new Error(`에이전트 컴파일 실패 (Unity ${editorVersion})\n${(r.stdout || r.stderr).trim().split('\n').slice(0, 10).join('\n')}`)
-  rmSync(built, { recursive: true, force: true })
-  renameSync(tmp, built)
+  // 다른 세션이 동시에 만들었을 수 있다. 폴더째 바꾸면 한쪽이 실패하므로 파일만 바꿔 넣는다 (내용은 같다)
+  mkdirSync(built, { recursive: true })
+  renameSync(join(tmp, AGENT_DLL), out)
+  rmSync(tmp, { recursive: true })
   return out
 }
 
@@ -65,6 +69,10 @@ export async function installAgent(slot: Slot): Promise<void> {
   const old = readConfig(slot)
   // 원본을 Unity 로 연 적이 없으면 Library 가 없다
   mkdirSync(join(slot.project, 'Library'), { recursive: true })
+  // 새 파일로 바꿔 넣는다. 있던 파일에 덮어쓰면 macOS 가 서명이 깨진 것으로 보고 불러오는 프로세스를 끝낸다
+  const library = join(slot.project, 'Library', `unity-rt-${DEVICE_ID}`)
+  copyFileSync(join(ROOT, 'agent', DEVICE_ID), `${library}.tmp`)
+  renameSync(`${library}.tmp`, library)
   writeAtomic(join(slot.project, AGENT_CONFIG), JSON.stringify({ slot: slot.name, port: await freePort(), width: old?.width ?? 0, height: old?.height ?? 0 }))
 }
 
@@ -91,6 +99,8 @@ export type AgentState = {
   // 게임 소리를 껐는지. 켤 때 끈다
   muted: boolean
   screenError: string | null, commandError: string | null
+  // 기기 ID 를 사용자 에디터와 다르게 만들지 못한 이유
+  deviceIdError: string | null
   tickAgeMs: number, shownFrame: number, streams: number
 }
 

@@ -96,6 +96,7 @@ namespace UnityRt
         static int _captures;
         static int _encoding;
         static volatile string _screenError;
+        static string _deviceIdError;
         static volatile string _commandError;
         static readonly List<string> CompileErrors = new List<string>();
         static double _lastWindowCheckMs;
@@ -117,6 +118,8 @@ namespace UnityRt
                 GameScreen.SetSize(_config.width > 0 && _config.height > 0 ? new Vector2Int(_config.width, _config.height) : GameScreen.DefaultSize());
             }
             catch (Exception e) when (e is MissingMemberException || e is ArgumentException) { _screenError = e.Message; }
+
+            _deviceIdError = DeviceId.Separate(_config.slot);
 
             // 창이 없어 어디서 나는 소리인지 알 수 없으므로 끈 채로 시작한다. 재생 상태와 음량 값은 그대로라 게임 동작은 바뀌지 않는다
             // 값은 게임 시작, 컴파일 뒤에도 남고 에디터를 끄면 사라진다 (실측). 켤 때 한 번만 꺼야 그 뒤에 켠 소리가 유지된다
@@ -258,6 +261,7 @@ namespace UnityRt
             Interlocked.Exchange(ref _lastTickTicks, Clock.Elapsed.Ticks);
             if (HeartbeatLost(now)) return;
             if (CompileFailed && CompileErrors.Count == 0) ReadCompileErrors();
+            if (DeviceId.Reloading) _deviceIdError = DeviceId.RequestReload();
 
             // 캡처보다 먼저: 명령이 바꾼 결과가 같은 Tick 의 화면에 나온다
             while (true)
@@ -294,7 +298,8 @@ namespace UnityRt
                 ",\"willPlay\":" + Json(EditorApplication.isPlayingOrWillChangePlaymode) +
                 ",\"isPaused\":" + Json(EditorApplication.isPaused) +
                 ",\"isCompiling\":" + Json(EditorApplication.isCompiling) +
-                ",\"isUpdating\":" + Json(EditorApplication.isUpdating) +
+                // 컴파일 오류가 있으면 리로드되지 않는다. 그동안은 게임도 시작할 수 없고, 고치면 컴파일 뒤에 리로드된다
+                ",\"isUpdating\":" + Json(EditorApplication.isUpdating || (DeviceId.Reloading && !EditorUtility.scriptCompilationFailed)) +
                 ",\"isResolving\":" + Json(_resolve != null) +
                 ",\"resolveError\":" + Json(_resolveError) +
                 ",\"refreshes\":" + _refreshes +
@@ -309,7 +314,8 @@ namespace UnityRt
                 ",\"muted\":" + Json(EditorUtility.audioMasterMute) +
                 ",\"width\":" + GameScreen.Size.x +
                 ",\"height\":" + GameScreen.Size.y +
-                ",\"screenError\":" + Json(_screenError);
+                ",\"screenError\":" + Json(_screenError) +
+                ",\"deviceIdError\":" + Json(_deviceIdError);
         }
 
         // HTTP 스레드에서 부른다. tickAgeMs 는 메인 스레드가 마지막으로 돈 뒤 지난 시간
