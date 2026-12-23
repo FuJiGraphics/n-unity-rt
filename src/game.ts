@@ -1,7 +1,7 @@
 // 게임 조작, 코드 반영. 목표 상태가 될 때까지 기다린 뒤 결과를 돌려준다
 import { join } from 'node:path'
 import { agentPort, type AgentState, askAgent, tellAgent } from './agent.ts'
-import { clearImportPending, importPending, pipelineReady, pipelineStarted, type Slot, slotDir, type SyncResult, syncSlot } from './slot.ts'
+import { clearImportPending, codeDirs, importPending, pipelineReady, pipelineStarted, type Slot, slotDir, stopHelpers, type SyncResult, syncSlot, usesBurst } from './slot.ts'
 import { REFUSED_LIMIT_MS } from './phase.ts'
 import { isAlive, sleep } from './sys.ts'
 import { cliError, unity } from './unity.ts'
@@ -73,12 +73,13 @@ async function tell(slot: Slot, action: string, query?: Record<string, string>):
  * [게임 시작]
  * - 실행 중이 되고 첫 프레임이 돌 때까지 기다린다
  * - 컴파일 오류가 있거나, 시작했다가 바로 정지하면 이유와 함께 실패한다
+ * - fast: 코드를 다시 불러오지 않고 시작한다. 안 되는 상황이면 보통 방식으로 시작한다 (반환값의 fast 가 false)
  */
-export async function play(slot: Slot, scene: string | undefined, timeoutMs: number): Promise<AgentState> {
+export async function play(slot: Slot, scene: string | undefined, timeoutMs: number, fast: boolean): Promise<AgentState> {
   const before = await waitCalm(slot)
   if (before.isPlaying && !scene) return before
   if (before.compileFailed) throw new Error(`컴파일 오류가 있어 시작할 수 없음\n${before.compileErrors.join('\n')}`)
-  await tell(slot, 'play', scene ? { scene } : {})
+  await tell(slot, 'play', { ...scene && { scene }, ...fast && { fast: '1' } })
   let entered = false, idle = 0
   return waitState(slot, '게임 시작', timeoutMs, s => {
     if (s.isPlaying) { entered = true; return s.tickAgeMs < 1000 && s.activity === 'EnteredPlayMode' && (s.isPaused || s.frame > 1) }
@@ -190,6 +191,8 @@ export async function syncRunning(slot: Slot, keep: boolean): Promise<SyncResult
   const unfinished = importPending(slot.name)
   const result = await syncSlot(slot, keep)
   const { touched } = result
+  // 컴파일을 기다리는 동안 같이 찾는다. 큰 프로젝트에서 1초쯤 걸린다
+  const burst = slot.burstOff && (unfinished || touched.some(p => /\.(cs|dll)$/.test(p) || p === join('Packages', 'manifest.json'))) ? usesBurst(codeDirs(slot.project)) : undefined
   if (touched.length > 0 || unfinished) {
     if (unfinished || touched.some(p => p === join('Packages', 'manifest.json') || /^Packages\/[^/]+\/package\.json$/.test(p))) {
       await tell(slot, 'resolve')
@@ -212,7 +215,10 @@ export async function syncRunning(slot: Slot, keep: boolean): Promise<SyncResult
   const after = await waitCalm(slot)
   // 오류가 있는 채로 켠 에디터는 오류를 고쳐야 CLI 서버가 뜬다. 다음 명령이 바로 되도록 기다린다
   if (before.compileFailed && !after.compileFailed) for (let i = 0; i < 60 && !await pipelineReady(slot); i++) await sleep(500)
+  // 컴파일 오류로 끝나도 알린다. 오류만 고친 다음 반영에는 Burst 코드가 들어 있지 않아 알릴 기회가 없다
+  result.needsBurst = await burst
   if (after.compileFailed) throw new CompileError(result, after.compileErrors.join('\n'))
+  await stopHelpers(slot)
   return result
 }
 

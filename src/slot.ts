@@ -3,10 +3,10 @@
 import { spawn } from 'node:child_process'
 import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { AGENT_CONFIG, AGENT_PACKAGE, agentPort, installAgent, movePort } from './agent.ts'
+import { AGENT_CONFIG, AGENT_PACKAGE, agentPort, installAgent, movePort, tellAgent } from './agent.ts'
 import { RT_HOME, writeAtomic } from './files.ts'
 import { isolatedCommand } from './home.ts'
-import { findProcesses, freePort, isAlive, listenSockets, processGroup, run, sleep, terminate } from './sys.ts'
+import { childrenOf, findProcesses, freePort, isAlive, listenSockets, processGroup, run, sleep, terminate } from './sys.ts'
 import { cliError, editorAppPath, editorBinary, projectEditorVersion, unity } from './unity.ts'
 
 const SLOTS = join(RT_HOME, 'slots')
@@ -28,6 +28,8 @@ export type Slot = {
   editorPid?: number
   // 에디터를 켠 rt 버전. 에이전트가 그 버전이다
   editorRt?: string
+  // Burst 를 끄고 켰는지
+  burstOff?: boolean
   // 켜는 중이면 있다. pid 는 켜고 있는 rt
   starting?: { at: number, pid: number, step: string }
   // 사본이 있을 때 켜는 데 걸린 시간. 화면에서 "보통 N초" 로 보여 준다. 사본을 새로 만들 때는 훨씬 오래 걸려 쓰지 않는다
@@ -341,9 +343,33 @@ async function pinPipelinePort(project: string): Promise<void> {
 }
 
 /**
+ * [프로젝트 코드가 있는 폴더]
+ * - Assets, Packages, manifest 가 file: 로 연결한 폴더. 받아 온 패키지(URP 등)는 뺀다
+ */
+export function codeDirs(project: string): string[] {
+  const packages = join(project, 'Packages')
+  const { dependencies } = JSON.parse(readFileSync(join(packages, 'manifest.json'), 'utf8')) as { dependencies: Record<string, string> }
+  const linked = Object.values(dependencies).filter(v => v.startsWith('file:')).map(v => resolve(packages, v.slice(5)))
+  return [join(project, 'Assets'), packages, ...linked]
+}
+
+/**
+ * [Burst 를 쓰는 코드가 있는지]
+ * - paths: 찾아볼 폴더나 파일. [BurstCompile] 이 있는 코드나, 그것을 쓴 dll 을 찾는다
+ */
+export async function usesBurst(paths: string[]): Promise<boolean> {
+  const r = await run('find', ['-L', ...paths,
+    '(', '-name', '*.cs', '-exec', 'grep', '-lE', '^[[:space:]]*\\[[^]]*BurstCompile', '{}', '+', ')',
+    '-o', '(', '-name', '*.dll', '-exec', 'grep', '-lF', 'BurstCompileAttribute', '{}', '+', ')'])
+  return r.stdout !== ''
+}
+
+/**
  * [에디터 프로세스 시작]
  * - 창 없는 batchmode, -quit 없이 상주. -nographics 는 쓰지 않는다 (카메라 렌더에서 에디터가 죽음, 실측)
  * - -ignoreCompilerErrors: 컴파일 오류가 있어도 켠다. 없으면 바로 꺼져서 오류를 고친 뒤 반영할 곳이 없다
+ * - 프로젝트 코드가 Burst 를 쓰지 않으면 끈다. Unity 패키지만 쓰면 하는 일은 같고 계산만 느려진다. 켜 두면 쓰지 않아도 에디터 메모리의 절반 이상을 차지하고 늦게 켜진다
+ *   (실측: 큰 모바일 프로젝트에서 3.7GB -> 1.6GB, 27초 -> 15초)
  * - 준비를 기다리지 않는다
  */
 export async function launchEditor(slot: Slot, version: string): Promise<Slot> {
@@ -358,11 +384,13 @@ export async function launchEditor(slot: Slot, version: string): Promise<Slot> {
   const bin = editorBinary(await editorAppPath(slot.editorVersion))
   const log = join(slotDir(slot.name), 'editor.log')
   rmSync(log, { force: true })
-  const { cmd, args, env } = await isolatedCommand(slot.name, slotDir(slot.name), slot.source, bin, ['-batchmode', '-ignoreCompilerErrors', '-projectPath', slot.project, '-logFile', log])
+  const burstOff = !await usesBurst(codeDirs(slot.project))
+  const { cmd, args, env } = await isolatedCommand(slot.name, slotDir(slot.name), slot.source, bin, ['-batchmode', '-ignoreCompilerErrors', '-projectPath', slot.project, '-logFile', log,
+    ...burstOff ? ['--burst-disable-compilation'] : []])
   const child = spawn(cmd, args, { detached: true, stdio: 'ignore', env })
   child.unref()
   clearImportPending(slot.name) // 켜질 때 바뀐 파일을 모두 읽는다
-  return updateSlot(slot.name, { editorPid: child.pid, editorRt: version, stopped: undefined, failed: undefined })
+  return updateSlot(slot.name, { editorPid: child.pid, editorRt: version, burstOff, stopped: undefined, failed: undefined })
 }
 
 /**
@@ -382,6 +410,18 @@ export async function pipelineReady(slot: Slot): Promise<boolean> {
   if (!pipelineStarted(slot)) return false
   const r = await unity(['status', '--project-path', slot.project, '--format', 'json'], 15_000)
   return r.ok && r.stdout.includes('"state": "ready"')
+}
+
+/**
+ * [다 쓴 보조 프로세스 끄기]
+ * - 패키지 관리 서버와 컴파일 후처리(ILPP) 서버. 켤 때와 컴파일할 때만 쓰는데 합쳐서 0.3GB 에서 1GB 를 계속 잡고 있다
+ * - 다시 필요하면 Unity 가 스스로 켠다. 그때 늦어지는 시간은 0.1초다 (실측)
+ * - 임포트 워커는 많은 파일을 임포트한 뒤 2, 3개가 남고 하나가 0.5GB 넘게 쓴다. 하나로 줄인다.
+ *   직접 끄면 게임 로그에 오류가 남고, 0 개로 지정하면 6000.6 이 거부한다 (실측). 줄이지 못해도 동작은 같으므로 결과를 보지 않는다
+ */
+export async function stopHelpers(slot: Slot): Promise<void> {
+  for (const pid of await childrenOf(slot.editorPid!, /\/(UnityPackageManager|Unity\.ILPP\.Runner) /)) terminate(pid)
+  if ((await childrenOf(slot.editorPid!, / -name AssetImportWorker/)).length > 1) await tellAgent(slot, 'one-worker')
 }
 
 /**
@@ -693,6 +733,8 @@ export type SyncResult = {
   reverted: string[], kept: string[], backup?: string
   // 사본 에디터가 다시 읽어야 하는 모든 파일
   touched: string[]
+  // Burst 를 끄고 켠 에디터에 Burst 를 쓰는 코드를 반영했는지. 끌 때까지 Burst 없이 돌고 Burst 오류도 나오지 않는다
+  needsBurst?: boolean
 }
 
 /**

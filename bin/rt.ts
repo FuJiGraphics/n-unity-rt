@@ -3,7 +3,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { dirname, extname, join, resolve } from 'node:path'
-import { type AgentState, askAgent } from '../src/agent.ts'
+import { type AgentState, askAgent, tellAgent } from '../src/agent.ts'
 import { CompileError, describe, evalCode, mute, pause, play, requireCli, resize, shot, step, stop, syncRunning, waitCalm, waitCondition } from '../src/game.ts'
 import { claim, COPY_MS, copyLife, ensureSlot, IDLE_MS, isOpening, liveOwners, markBusy, offerViewer, oldEditor, release, usedByOthers, viewerUrl } from '../src/life.ts'
 import { allMemos, eraseMemos, type Memo, readMemo, writeMemo } from '../src/memo.ts'
@@ -26,7 +26,8 @@ const USAGE = `사용법: unity-rt <명령> [슬롯] [인자]
   memo ['내용']                        사본의 제목 메모 쓰기 (로그인한 계정 등). 내용 없이 쓰면 모든 메모 보기, '' 는 지우기
 
 게임 조작
-  play [--scene 경로] [--until '식']   게임 시작. 실행될 때까지 대기 (--until: C# 식이 참이 될 때까지 더 대기)
+  play [--scene 경로] [--until '식'] [--fast]
+                                       게임 시작. 실행될 때까지 대기 (--until: C# 식이 참이 될 때까지 더 대기, --fast: 코드를 다시 불러오지 않고 바로 시작)
   stop, pause, resume, step [횟수]     정지, 일시정지, 계속, 다음 프레임
   size 1080x1920 | auto                게임 해상도
   mute, unmute                         게임 소리 끄기, 켜기. 처음에는 꺼져 있음
@@ -38,7 +39,7 @@ const USAGE = `사용법: unity-rt <명령> [슬롯] [인자]
   wait '식' [--pause] [--timeout 초]   C# 식이 참이 될 때까지 대기 (--pause: 그 프레임에서 멈춤)
 
 코드
-  sync [--play] [--keep]               원본 코드 반영, 컴파일 결과까지 대기 (--play: 정지 후 반영하고 다시 시작, --keep: 사본에서 고친 파일 유지)
+  sync [--play] [--keep]               원본 코드 반영, 컴파일 결과까지 대기 (--play: 정지 후 반영하고 다시 시작. --scene, --fast 도 쓸 수 있다. --keep: 사본에서 고친 파일 유지)
   unity <인자...>                      공식 Unity CLI 의 unity command 실행
 
 게임 조작, 확인, 코드 명령에 --note '무엇을 확인하는지' 를 붙이면 화면의 최근 작업에 표시됨
@@ -49,14 +50,14 @@ const OPTIONS: Record<string, { values?: string[], flags?: string[], args: [min:
   open: { values: ['name'], args: [0, 1] }, close: { args: [0, 0] }, clean: { args: [0, 1] }, restart: { args: [0, 0] },
   protect: { args: [0, 0] }, unprotect: { args: [0, 0] },
   status: { flags: ['json'], args: [0, 0] }, list: { args: [0, 0] }, memo: { args: [0, 1] },
-  play: { values: ['scene', 'until', 'timeout'], args: [0, 0] },
+  play: { values: ['scene', 'until', 'timeout'], flags: ['fast'], args: [0, 0] },
   stop: { args: [0, 0] }, pause: { args: [0, 0] }, resume: { args: [0, 0] }, step: { args: [0, 1] },
   size: { args: [1, 1] }, mute: { args: [0, 0] }, unmute: { args: [0, 0] },
   screenshot: { args: [0, 1] },
   logs: { values: ['level', 'grep', 'tail'], flags: ['since-play', 'full'], args: [0, 0] },
   eval: { values: ['file', 'timeout'], args: [0, 1] },
   wait: { values: ['timeout'], flags: ['pause'], args: [1, 1] },
-  sync: { flags: ['play', 'keep'], args: [0, 0] },
+  sync: { values: ['scene'], flags: ['play', 'fast', 'keep'], args: [0, 0] },
   // 내부용: 뷰어 서버, 화면의 다시 켜기 버튼, 뒤에서 정리
   view: { values: ['port'], args: [0, 0] }, wake: { args: [0, 0] }, tidy: { args: [0, 0] },
 }
@@ -145,6 +146,7 @@ function reportSync(r: SyncResult): void {
   const n = r.changed.length
   out(n === 0 ? '[rt] 원본에서 바뀐 파일 없음' : `[rt] 원본 변경 ${n}개 반영${n <= 10 ? `: ${r.changed.join(', ')}` : ''}`)
   if (r.reverted.length > 0) out(`[rt] 사본에서 바뀐 파일 ${r.reverted.length}개를 원본으로 되돌림: ${r.reverted.slice(0, 10).join(', ')} (바뀐 내용 보관: ${r.backup})`)
+  if (r.needsBurst) out('[rt] 반영한 코드에 [BurstCompile] 이 있지만 이 Unity 는 Burst 를 끄고 켰음. Burst 오류도 나오지 않는다. Burst 로 확인하려면: unity-rt restart')
   if (r.kept.length > 0) out(`[rt] 사본에서 바뀐 파일 ${r.kept.length}개는 그대로 둠: ${r.kept.slice(0, 10).join(', ')}`)
 }
 
@@ -505,12 +507,27 @@ async function passthrough(argv: string[]): Promise<void> {
   const slot = await ready(name)
   await offerViewer(slot, info)
   await requireCli(slot)
+  // 테스트와 메뉴는 프로젝트 코드를 실행한다. static 값이 바뀔 수 있어 다음 --fast 는 보통 방식으로 시작하게 한다
+  // 명령 앞에 옵션이 오거나 여러 명령을 JSON 하나로 묶을 수도 있어 전체에서 찾는다. 잘못 걸려도 시작이 몇 초 늦을 뿐이다
+  if (/\btest\b|invoke_menu/.test(args.join(' '))) await tellAgent(slot, 'touched')
   const code = await working(name, 'other', note ?? 'Unity 명령 실행', () => new Promise<number>((ok, fail) => {
     const child = spawn('unity', ['--no-banner', '--non-interactive', 'command', '--project-path', slot.project, ...args], { stdio: 'inherit', env: UTF8_ENV })
     child.on('error', fail)
     child.on('close', c => ok(c ?? 1))
   }))
   process.exitCode = code
+}
+
+/**
+ * [게임 시작]
+ * - 요청한 방식과 다르면 알린다. --fast 를 썼는데 보통 방식으로 시작했거나, 보통 방식을 원하는데 이미 --fast 로 실행 중인 경우
+ */
+async function start(slot: Slot, p: Parsed, timeoutMs: number): Promise<AgentState> {
+  const from = Date.now(), fast = p.flag.has('fast')
+  const s = await working(slot.name, 'play', p.opt.note ?? '게임 시작', () => play(slot, p.opt.scene, timeoutMs, fast))
+  if (fast && !s.fast && s.playedAt >= from) info('[rt] --fast 를 쓰지 않고 시작함. 코드를 불러온 뒤 게임, eval, 테스트, 메뉴 중 하나를 실행했음 (또는 프로젝트가 스스로 코드를 다시 불러오지 않게 정해 둠)')
+  if (!fast && s.fast && s.playedAt < from) info('[rt] --fast 로 시작한 게임이 이미 실행 중이라 다시 시작하지 않음. 보통 방식으로 확인하려면 stop 한 뒤 play')
+  return s
 }
 
 const CONTROL: Record<string, { text: string, run: (slot: Slot, p: Parsed) => ReturnType<typeof stop> }> = {
@@ -563,6 +580,7 @@ async function main(): Promise<void> {
   if (cmd === 'restart') return restart(name)
   if (cmd === 'sync') {
     const keep = p.flag.has('keep')
+    if ((p.flag.has('fast') || p.opt.scene) && !p.flag.has('play')) throw new Error('--fast 와 --scene 은 --play 와 같이 쓴다: unity-rt sync --play --fast --scene 경로')
     await sync(name, keep, p.flag.has('play'), p.opt.note)
     const { leftOut } = loadSlot(name)
     if (!keep && leftOut) {
@@ -571,7 +589,7 @@ async function main(): Promise<void> {
       const unlock = await lockSlot(name, info)
       try { updateSlot(name, { leftOut: undefined }) } finally { unlock() }
     }
-    if (p.flag.has('play')) out(describe(await working(name, 'play', p.opt.note ?? '게임 시작', () => play(loadSlot(name), undefined, 300_000))))
+    if (p.flag.has('play')) out(describe(await start(loadSlot(name), p, 300_000)))
     await offerViewer(loadSlot(name), info)
     return
   }
@@ -581,13 +599,13 @@ async function main(): Promise<void> {
   const note = p.opt.note
   if (CONTROL[cmd]) out(describe(await working(name, cmd as Kind, note ?? CONTROL[cmd].text, () => CONTROL[cmd].run(slot, p))))
   else if (cmd === 'play') {
-    const start = Date.now(), timeout = seconds(p.opt.timeout, 300)
-    let s = await working(name, 'play', note ?? '게임 시작', () => play(slot, p.opt.scene, timeout))
+    const from = Date.now(), timeout = seconds(p.opt.timeout, 300)
+    let s = await start(slot, p, timeout)
     if (p.opt.until) {
-      await working(name, 'wait', note ?? '준비될 때까지 대기', () => waitCondition(slot, p.opt.until!, false, Math.max(1000, timeout - (Date.now() - start))))
+      await working(name, 'wait', note ?? '준비될 때까지 대기', () => waitCondition(slot, p.opt.until!, false, Math.max(1000, timeout - (Date.now() - from))))
       s = await waitCalm(slot)
     }
-    out(`${describe(s)} (${((Date.now() - start) / 1000).toFixed(1)}초)`)
+    out(`${describe(s)} (${((Date.now() - from) / 1000).toFixed(1)}초)`)
   } else if (cmd === 'eval') {
     if (!p.opt.file === !p.args[0]) throw new Error("코드나 --file 중 하나를 지정: unity-rt eval 'return Time.frameCount;'")
     await requireCli(slot)

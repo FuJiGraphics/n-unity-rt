@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path'
 import { askAgent } from './agent.ts'
 import { isNewer, VERSION } from './files.ts'
 import { begin } from './recent.ts'
-import { editorExitReason, isProtected, lastUsed, launchEditor, loadSlot, lockSlot, markUsed, pipelineReady, type Slot, slotDir, slotsToReuse, stopEditor, updateSlot, verifySlotPorts } from './slot.ts'
+import { editorExitReason, isProtected, lastUsed, launchEditor, loadSlot, lockSlot, markUsed, pipelineReady, type Slot, slotDir, slotsToReuse, stopEditor, stopHelpers, updateSlot, verifySlotPorts } from './slot.ts'
 import { currentProcess, findSession, isAlive, isSameProcess, type ProcessId, run, sleep } from './sys.ts'
 import { makeCopy, tidyInBackground } from './tidy.ts'
 import { spawnViewer, viewerInfo } from './view.ts'
@@ -176,6 +176,7 @@ async function openEditor(name: string, already: boolean, log: (s: string) => vo
     if (!already) slot = await launchEditor(slot, VERSION)
     await waitReady(slot)
     await verifySlotPorts(slot)
+    await stopHelpers(slot)
     updateSlot(name, { starting: undefined, ...(already || copied ? {} : { lastStartMs: Date.now() - at }) })
     markUsed(name)
     log(`[rt] 준비됨 (${Math.round((Date.now() - at) / 1000)}초)`)

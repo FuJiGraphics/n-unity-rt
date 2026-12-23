@@ -113,6 +113,17 @@ export async function processGroup(root: number | undefined, project: string): P
 }
 
 /**
+ * [바로 아래 자식 프로세스]
+ * - 명령줄이 command 와 맞는 것만
+ */
+export async function childrenOf(parent: number, command: RegExp): Promise<number[]> {
+  return (await ps(['-A', '-o', 'pid=,ppid=,command='])).split('\n').flatMap(line => {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/)
+    return m && Number(m[2]) === parent && command.test(m[3]) ? [Number(m[1])] : []
+  })
+}
+
+/**
  * [명령줄로 프로세스 찾기]
  * - 명령줄이 start 로 시작하고 part 를 포함하는 프로세스
  */

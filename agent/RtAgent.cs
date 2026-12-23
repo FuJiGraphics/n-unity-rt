@@ -92,6 +92,12 @@ namespace UnityRt
         static RenderTexture _streamRt;
         static double _lastCaptureMs = -1e9;
         static int _capturedFrame = -1;
+        static int _tickedFrame = -1;
+        // 코드를 불러온 뒤 게임, eval, 테스트, 메뉴 중 하나를 실행함. static 값이 처음 상태가 아닐 수 있다
+        static volatile bool _touched;
+        static bool _fast;
+        // --fast 로 시작하는 동안 바꿔 둔 프로젝트의 원래 설정
+        static (bool enabled, EnterPlayModeOptions options)? _playOptions;
         static readonly Queue<Readback> Readbacks = new Queue<Readback>();
         static int _captures;
         static int _encoding;
@@ -128,6 +134,9 @@ namespace UnityRt
             _lastRequestTicks = _lastTickTicks = Clock.Elapsed.Ticks;
             TakeSnapshot();
             Listen();
+
+            // eval 은 메모리에서 만든 어셈블리를 불러온다. 파일에서 늦게 불러온 것과 실행 중에 만든 것(IsDynamic)은 eval 이 아니다
+            AppDomain.CurrentDomain.AssemblyLoad += (_, e) => { if (!e.LoadedAssembly.IsDynamic && e.LoadedAssembly.Location == "") _touched = true; };
 
             EditorApplication.update += Tick;
             EditorApplication.quitting += Stop;
@@ -194,6 +203,7 @@ namespace UnityRt
         static void Stop()
         {
             EditorApplication.update -= Tick;
+            RestorePlayOptions();
             CloseListener();
             foreach (var r in Readbacks) { r.Request.WaitForCompletion(); r.Pixels.Dispose(); }
             Readbacks.Clear();
@@ -203,6 +213,12 @@ namespace UnityRt
 
         static void OnPlayModeChanged(PlayModeStateChange s)
         {
+            if (s == PlayModeStateChange.EnteredPlayMode)
+            {
+                // 보통 방식은 시작하면서 코드를 다시 불러온다. 그 전에 표시하면 지워지므로 시작한 뒤에 한다
+                _touched = true;
+                RestorePlayOptions();
+            }
             if (s == PlayModeStateChange.ExitingEditMode) SessionState.SetString(PlayedAtKey, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture));
             // 게임이 Awake 에서 정한 값은 그대로 둔다
             if (s == PlayModeStateChange.EnteredPlayMode && Application.targetFrameRate <= 0) Application.targetFrameRate = TargetFrameRate;
@@ -281,6 +297,19 @@ namespace UnityRt
             StepShot();
             CaptureForStream(now);
             FinishReadbacks(now);
+            RestUntilNextFrame();
+        }
+
+        /// <summary>
+        /// [다음 게임 프레임까지 쉬기]
+        /// - 창 없는 에디터는 Play 중에 쉬지 않고 돈다. 60프레임 게임에서도 초당 9,000번 넘게 돌며 코어 2개 이상을 쓴다 (실측)
+        /// - 게임 프레임이 진행되지 않은 Tick 에서만 쉰다. 프레임마다 할 일이 많은 게임은 느려지지 않는다
+        /// </summary>
+        static void RestUntilNextFrame()
+        {
+            if (!EditorApplication.isPlaying || EditorApplication.isPaused) return;
+            if (Time.frameCount == _tickedFrame) Thread.Sleep(1);
+            _tickedFrame = Time.frameCount;
         }
 
         /// <summary>
@@ -307,6 +336,7 @@ namespace UnityRt
                 ",\"compileFailed\":" + Json(CompileFailed) +
                 ",\"compileErrors\":" + Json(CompileErrors) +
                 ",\"activity\":" + Json(_activity) +
+                ",\"fast\":" + Json(_fast) +
                 ",\"playedAt\":" + SessionState.GetString(PlayedAtKey, "0") +
                 ",\"frame\":" + Time.frameCount +
                 ",\"scene\":" + Json(SceneManager.GetActiveScene().path) +
@@ -523,7 +553,12 @@ namespace UnityRt
 
         // ---------------- 명령 (메인 스레드에서 실행) ----------------
 
-        static string Play(string scene)
+        /// <summary>
+        /// [게임 시작]
+        /// - fast: 코드를 다시 불러오지 않고 시작한다 (Unity 의 Enter Play Mode 설정). 큰 프로젝트에서 8초가 1초로 준다 (실측)
+        ///   이전 값이 static 에 남아 있을 수 있으면(_touched) 보통 방식으로 시작한다. 프로젝트가 이 설정을 스스로 켜 두었으면 그대로 따른다
+        /// </summary>
+        static string Play(string scene, bool fast)
         {
             if (EditorApplication.isPlaying)
             {
@@ -540,8 +575,28 @@ namespace UnityRt
                 if (!File.Exists(scene)) throw new FileNotFoundException("장면 파일이 없음: " + scene);
                 UnityEditor.SceneManagement.EditorSceneManager.OpenScene(scene);
             }
+            RestorePlayOptions();
+            bool enabled = EditorSettings.enterPlayModeOptionsEnabled;
+            var options = EditorSettings.enterPlayModeOptions;
+            _fast = fast && !_touched && !(enabled && options.HasFlag(EnterPlayModeOptions.DisableDomainReload));
+            if (_fast)
+            {
+                _playOptions = (enabled, options);
+                EditorSettings.enterPlayModeOptions = EnterPlayModeOptions.DisableDomainReload;
+                EditorSettings.enterPlayModeOptionsEnabled = true;
+            }
             EditorApplication.isPlaying = true;
+            // 게임 시작을 막는 에디터 코드가 있으면 바로 취소된다
+            if (!EditorApplication.isPlayingOrWillChangePlaymode) RestorePlayOptions();
             return null;
+        }
+
+        // 시작하지 못하고 끝나도 남지 않게, 시작한 뒤와 다시 시작하기 전, 코드를 다시 불러오기 전에 부른다
+        static void RestorePlayOptions()
+        {
+            if (_playOptions == null) return;
+            (EditorSettings.enterPlayModeOptionsEnabled, EditorSettings.enterPlayModeOptions) = _playOptions.Value;
+            _playOptions = null;
         }
 
         static string Step()
@@ -642,7 +697,7 @@ namespace UnityRt
                         else Respond(ctx, 200, "{\"met\":false,\"error\":\"조건 대기가 이미 끝남\"}");
                         return;
                     case "POST /unwatch": Watches.TryRemove(q["id"] ?? "", out _); Respond(ctx, 200, "{\"ok\":true}"); return;
-                    case "POST /play": var scene = q["scene"]; Respond(ctx, 200, Send("play " + scene, () => Play(scene))); return;
+                    case "POST /play": var scene = q["scene"]; bool fast = q["fast"] == "1"; Respond(ctx, 200, Send("play " + scene, () => Play(scene, fast))); return;
                     case "POST /stop": Respond(ctx, 200, Send("stop", () => { EditorApplication.isPlaying = false; return null; })); return;
                     case "POST /pause": Respond(ctx, 200, Send("pause", () => { EditorApplication.isPaused = true; return null; })); return;
                     case "POST /resume": Respond(ctx, 200, Send("resume", () => { EditorApplication.isPaused = false; return null; })); return;
@@ -651,6 +706,8 @@ namespace UnityRt
                     case "POST /unmute": Respond(ctx, 200, Send("unmute", () => { EditorUtility.audioMasterMute = false; return null; })); return;
                     case "POST /resolve": Respond(ctx, 200, Send("resolve", Resolve)); return;
                     case "POST /refresh": Respond(ctx, 200, Send("refresh", Refresh)); return;
+                    case "POST /touched": _touched = true; Respond(ctx, 200, "{\"ok\":true}"); return;
+                    case "POST /one-worker": Respond(ctx, 200, Send("one-worker", () => { AssetDatabase.DesiredWorkerCount = 1; AssetDatabase.ForceToDesiredWorkerCount(); return null; })); return;
                     case "POST /size": int width = int.Parse(q["width"]), height = int.Parse(q["height"]); Respond(ctx, 200, Send("size " + width + "x" + height, () => Resize(width, height))); return;
                     // 포트가 다른 프로그램과 겹쳤을 때 rt 가 부른다. 답을 보낸 뒤 옮긴다
                     case "POST /move-port": Respond(ctx, 200, "{\"ok\":true}"); lock (QueueLock) Commands.Enqueue(new Command { Name = "move-port", Run = () => { MovePort(); return null; } }); return;
