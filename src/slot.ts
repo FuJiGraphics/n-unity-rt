@@ -5,6 +5,7 @@ import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, 
 import { basename, dirname, join, resolve } from 'node:path'
 import { AGENT_CONFIG, AGENT_PACKAGE, agentPort, installAgent, movePort } from './agent.ts'
 import { RT_HOME, writeAtomic } from './files.ts'
+import { isolatedCommand } from './home.ts'
 import { findProcesses, freePort, isAlive, listenSockets, processGroup, run, sleep, terminate } from './sys.ts'
 import { cliError, editorAppPath, editorBinary, projectEditorVersion, unity } from './unity.ts'
 
@@ -22,8 +23,6 @@ export type Slot = {
   source: string
   project: string
   editorVersion: string
-  // 사본 제품 이름 뒤에 붙이는 글자. 슬롯마다 달라야 로그인 정보와 저장 파일이 섞이지 않는다
-  suffix: string
   // 사본이 있는지. 안 써서 지웠거나 만들다가 끊겼으면 false 이고, 다음에 켤 때 다시 만든다
   created: boolean
   editorPid?: number
@@ -40,7 +39,8 @@ export type Slot = {
   leftOut?: { paths: string[], backups: string[], told?: boolean }
   viewerPid?: number
   viewerPort?: number
-  viewerRt?: string
+  // 원본의 회사와 제품 이름. PlayerPrefs 와 저장 폴더가 이것으로 나뉜다. 켠 적이 있으면 있다
+  product?: string
 }
 
 // ---------------- 슬롯 파일 ----------------
@@ -78,9 +78,8 @@ export function loadSlot(name: string): Slot {
     throw new Error(`슬롯 없음: ${name}. ${names.length ? `있는 슬롯: ${names.join(', ')}. ` : ''}열기: unity-rt open <프로젝트 폴더>${editsHint(name)}`)
   }
   const slot = JSON.parse(readFileSync(join(slotDir(name), 'slot.json'), 'utf8')) as Slot
-  // 0.1.7 이하가 만든 슬롯에는 suffix, created 가 없다. 그 버전의 값을 채워 기존 로그인 정보를 유지한다
-  // 사용자가 사본 폴더를 직접 지웠을 수도 있다
-  return { ...slot, suffix: slot.suffix ?? ' (rt)', created: (slot.created ?? true) && existsSync(join(slot.project, 'ProjectSettings')) }
+  // 0.1.7 이하가 만든 슬롯에는 created 가 없다. 사용자가 사본 폴더를 직접 지웠을 수도 있다
+  return { ...slot, created: (slot.created ?? true) && existsSync(join(slot.project, 'ProjectSettings')) }
 }
 
 /**
@@ -102,14 +101,13 @@ function lockHolder(file: string): string | undefined {
 }
 
 /**
- * [슬롯 잠금 시도]
- * - 같은 슬롯에 rt 명령과 뷰어의 자동 종료가 동시에 돌지 않게 한다 (여러 AI 세션이 같은 슬롯을 쓰는 경우)
+ * [잠금 시도]
  * - 잠금 파일에 pid 를 쓴다. 그 pid 가 살아 있는 rt 가 아니면 남은 잠금으로 보고 가져온다
  * - 내용까지 쓴 파일을 linkSync 로 한 번에 놓는다. 만든 뒤에 쓰면 그 사이 빈 파일을 본 다른 rt 가 남은 잠금으로 오해한다
  * - 반환값: 잠금 해제 함수. 다른 rt 가 잡고 있으면 undefined
  */
-export async function tryLockSlot(name: string): Promise<(() => void) | undefined> {
-  const file = join(slotDir(name), 'rt.lock'), mine = `${file}.${process.pid}`
+async function tryLock(file: string, missing: () => void): Promise<(() => void) | undefined> {
+  const mine = `${file}.${process.pid}`
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       writeFileSync(mine, String(process.pid))
@@ -117,7 +115,7 @@ export async function tryLockSlot(name: string): Promise<(() => void) | undefine
       // 슬롯을 지우고 나면 같은 이름의 새 슬롯이 이미 잠겨 있을 수 있다. 내 잠금만 푼다
       return () => { if (lockHolder(file) === String(process.pid)) rmSync(file) }
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') loadSlot(name) // 기다리는 사이 지워졌으면 그렇게 알리며 실패한다
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') missing()
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
       const holder = lockHolder(file)
       if (holder === undefined) continue
@@ -129,21 +127,44 @@ export async function tryLockSlot(name: string): Promise<(() => void) | undefine
   return undefined
 }
 
+async function waitLock(attempt: () => Promise<(() => void) | undefined>, what: string, log: (s: string) => void): Promise<() => void> {
+  const start = Date.now(), deadline = start + 15 * 60_000
+  let told = false
+  while (Date.now() < deadline) {
+    const unlock = await attempt()
+    if (unlock) return unlock
+    if (!told && Date.now() - start > 1500) { log(`[rt] ${what} 진행 중. 끝날 때까지 대기`); told = true }
+    await sleep(300)
+  }
+  throw new Error(`${what}: 15분 동안 끝나지 않음`)
+}
+
+/**
+ * [슬롯 잠금 시도]
+ * - 같은 슬롯에 rt 명령과 뷰어의 자동 종료가 동시에 돌지 않게 한다 (여러 AI 세션이 같은 슬롯을 쓰는 경우)
+ * - 기다리는 사이 슬롯이 지워졌으면 그렇게 알리며 실패한다
+ */
+export async function tryLockSlot(name: string): Promise<(() => void) | undefined> {
+  return tryLock(join(slotDir(name), 'rt.lock'), () => loadSlot(name))
+}
+
 /**
  * [슬롯 잠금 대기]
  * - 다른 rt 가 잡고 있으면 풀릴 때까지 기다린다 (첫 에디터 실행은 수 분 걸릴 수 있다)
  * - 반환값: 잠금 해제 함수
  */
 export async function lockSlot(name: string, log: (s: string) => void): Promise<() => void> {
-  const start = Date.now(), deadline = start + 15 * 60_000
-  let told = false
-  while (Date.now() < deadline) {
-    const unlock = await tryLockSlot(name)
-    if (unlock) return unlock
-    if (!told && Date.now() - start > 1500) { log(`[rt] ${name} 에서 다른 작업이 진행 중. 끝날 때까지 대기`); told = true }
-    await sleep(300)
-  }
-  throw new Error(`${name} 의 다른 작업이 15분 동안 끝나지 않음`)
+  return waitLock(() => tryLockSlot(name), `${name} 에서 다른 작업이`, log)
+}
+
+/**
+ * [슬롯 고르기 잠금]
+ * - 고르고 쓰는 세션으로 기록하기까지를 한 번에 한 rt 만 한다. 겹치면 두 세션이 같은 슬롯을 비어 있다고 보고 같이 쓰게 된다
+ * - 반환값: 잠금 해제 함수
+ */
+export async function lockChoice(log: (s: string) => void): Promise<() => void> {
+  mkdirSync(RT_HOME, { recursive: true })
+  return waitLock(() => tryLock(join(RT_HOME, 'open.lock'), () => {}), '다른 세션의 열기가', log)
 }
 
 export function markUsed(name: string): void {
@@ -153,6 +174,55 @@ export function markUsed(name: string): void {
 export function lastUsed(name: string): number {
   const file = join(slotDir(name), 'used')
   return existsSync(file) ? statSync(file).mtimeMs : 0
+}
+
+/**
+ * [삭제 방지]
+ * - 켠 사본은 자동 정리와 clean, close 가 지우지 않는다. 끄기 전까지 남는다
+ * - slot.json 과 다른 파일에 둔다. 화면과 명령이 동시에 slot.json 을 고치면 한쪽의 변경이 사라질 수 있다
+ * - 폴더 권한으로도 막는다. 삭제 방지를 모르는 0.3.0 이 다른 앱에서 아직 돌고 있으면 2시간 뒤에 지운다
+ */
+const protectFile = (name: string) => join(slotDir(name), 'protected')
+
+export function isProtected(name: string): boolean {
+  return existsSync(protectFile(name))
+}
+
+export async function setProtected(name: string, on: boolean): Promise<void> {
+  if (on) writeFileSync(protectFile(name), '')
+  const r = await run('chmod', on ? ['+a', 'everyone deny delete', slotDir(name)] : ['-N', slotDir(name)])
+  if (!r.ok) throw new Error(`삭제 방지를 바꾸지 못함: ${r.stderr.trim()}`)
+  if (!on) rmSync(protectFile(name), { force: true })
+}
+
+/**
+ * [원본을 아직 반영하지 않은 사본]
+ * - 전에 쓰고 남겨 둔 사본을 open 이 쓰기로 하면 표시하고, 원본과 맞추면(markSynced) 지운다
+ * - 그사이 open 이 끊기면 표시가 남는다. 다음 명령이 옛 코드와 이전 세션의 임시 코드로 실행하지 않게 한다
+ */
+const staleFile = (name: string) => join(slotDir(name), 'stale')
+
+export function isStale(name: string): boolean {
+  return existsSync(staleFile(name))
+}
+
+export function setStale(name: string, on: boolean): void {
+  if (on) writeFileSync(staleFile(name), '')
+  else rmSync(staleFile(name), { force: true })
+}
+
+// 이름 없이 열 때 붙는 이름인지 (기본 이름, 기본 이름-2 등)
+const isAutoName = (name: string, base: string) => name === base || (name.startsWith(`${base}-`) && /^\d+$/.test(name.slice(base.length + 1)))
+
+/**
+ * [이름 없이 열 때 고르는 순서]
+ * - 기본 이름이 먼저다. 계정과 저장 파일이 이름별로 따로라, 되도록 같은 이름을 써야 이어진다. 나머지는 최근에 쓴 순서다
+ * - 이름을 지어 열고 삭제 방지를 켠 사본은 뺀다. 사용자가 따로 쓰는 것이다. 이름을 붙이면 열린다
+ */
+export function slotsToReuse(source: string): string[] {
+  const base = baseName(source)
+  return slotNames().filter(n => sameSource(loadSlot(n), source) && (isAutoName(n, base) || !isProtected(n)))
+    .sort((a, b) => Number(b === base) - Number(a === base) || lastUsed(b) - lastUsed(a))
 }
 
 // ---------------- 사본 만들기 ----------------
@@ -177,6 +247,11 @@ export function sameSource(slot: Slot, source: string): boolean {
   return existsSync(slot.source) && realpathSync.native(slot.source) === source
 }
 
+export function assertSource(name: string, source: string): void {
+  const slot = loadSlot(name)
+  if (!sameSource(slot, source)) throw new Error(`${name} 은 다른 프로젝트(${slot.source})의 슬롯. --name 으로 다른 이름을 지정`)
+}
+
 /**
  * [슬롯 등록]
  * - 복사하기 전에 확인할 것을 모두 확인하고 slot.json 부터 쓴다. 그래야 복사하는 동안에도 화면을 보여 줄 수 있다
@@ -192,10 +267,10 @@ export async function registerSlot(source: string, name: string): Promise<boolea
     rmSync(dir, { recursive: true })
     throw new Error(`원본과 사본 폴더(${RT_HOME})가 다른 디스크에 있음. UNITY_RT_HOME 을 원본과 같은 디스크의 폴더로 지정`)
   }
-  const slot: Slot = { name, source, project: join(dir, 'project'), editorVersion, suffix: ` (rt ${name})`, created: false }
+  const slot: Slot = { name, source, project: join(dir, 'project'), editorVersion, created: false }
   const unlock = await lockSlot(name, () => {})
   try {
-    if (slotExists(name)) return false
+    if (slotExists(name)) { assertSource(name, source); return false }
     // 슬롯이 지워진 뒤 AI 가 기억하던 사본 경로에 파일을 썼으면 폴더가 생겨 있다. 사본을 만들면서 지워지지 않게 옮긴다
     if (existsSync(slot.project)) {
       mkdirSync(join(EDITS, name), { recursive: true })
@@ -225,10 +300,10 @@ export async function createCopy(slot: Slot): Promise<string[]> {
     if (!r.ok) throw new Error(`프로젝트 복사 실패 (${d}): ${r.stderr.trim().split('\n').slice(0, 5).join('\n')}`)
   }
   for (const f of STALE_FILES) rmSync(join(slot.project, f), { force: true })
-  // 사본에서 내용을 바꾸는 파일이 심볼릭 링크면 원본이 바뀐다. 일반 파일로 만든다
+  // 사본에서 내용을 바꾸는 파일은 새로 쓴다. 심볼릭 링크면 원본이 바뀌고, 읽기 전용이면(Perforce 등) 바꿀 수 없다
   for (const f of ['Packages/manifest.json', 'Packages/packages-lock.json', PROJECT_SETTINGS]) {
     const file = join(slot.project, f)
-    if (!lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) continue
+    if (!lstatSync(file, { throwIfNoEntry: false })) continue
     rmSync(file)
     writeFileSync(file, readFileSync(join(slot.source, f)))
   }
@@ -239,7 +314,7 @@ export async function createCopy(slot: Slot): Promise<string[]> {
   }
   await overrideManifest(slot)
   isolateProduct(slot)
-  markSynced(slot, slot.project)
+  await markSynced(slot, slot.project)
   setKept(slot.name, [])
   const links = await run('find', [join(slot.project, 'Assets'), join(slot.project, 'Packages'), '-type', 'l'])
   return links.stdout.split('\n').filter(Boolean).map(l => l.slice(slot.project.length + 1))
@@ -283,10 +358,20 @@ export async function launchEditor(slot: Slot, version: string): Promise<Slot> {
   const bin = editorBinary(await editorAppPath(slot.editorVersion))
   const log = join(slotDir(slot.name), 'editor.log')
   rmSync(log, { force: true })
-  const child = spawn(bin, ['-batchmode', '-ignoreCompilerErrors', '-projectPath', slot.project, '-logFile', log], { detached: true, stdio: 'ignore' })
+  const { cmd, args, env } = await isolatedCommand(slot.name, slotDir(slot.name), slot.source, bin, ['-batchmode', '-ignoreCompilerErrors', '-projectPath', slot.project, '-logFile', log])
+  const child = spawn(cmd, args, { detached: true, stdio: 'ignore', env })
   child.unref()
   clearImportPending(slot.name) // 켜질 때 바뀐 파일을 모두 읽는다
   return updateSlot(slot.name, { editorPid: child.pid, editorRt: version, stopped: undefined, failed: undefined })
+}
+
+/**
+ * [이번에 켠 에디터가 pipeline 서버를 연 적이 있는지]
+ * - 포트 파일이 없는 채로 공식 CLI 를 부르면 실패하지 않고 떠 있는 다른 에디터로 연결된다 (실측). 사용자 에디터일 수 있다
+ */
+export function pipelineStarted(slot: Slot): boolean {
+  const file = join(slot.project, PIPELINE_PORT_FILE)
+  return existsSync(file) && (JSON.parse(readFileSync(file, 'utf8')) as { pid: number }).pid === slot.editorPid
 }
 
 /**
@@ -294,9 +379,7 @@ export async function launchEditor(slot: Slot, version: string): Promise<Slot> {
  * - 포트 파일의 pid 가 이번에 켠 에디터여야 한다
  */
 export async function pipelineReady(slot: Slot): Promise<boolean> {
-  const file = join(slot.project, PIPELINE_PORT_FILE)
-  if (!existsSync(file)) return false
-  if ((JSON.parse(readFileSync(file, 'utf8')) as { pid: number }).pid !== slot.editorPid) return false
+  if (!pipelineStarted(slot)) return false
   const r = await unity(['status', '--project-path', slot.project, '--format', 'json'], 15_000)
   return r.ok && r.stdout.includes('"state": "ready"')
 }
@@ -368,10 +451,11 @@ export async function stopEditor(name: string, why: string): Promise<void> {
 const PROJECT_SETTINGS = 'ProjectSettings/ProjectSettings.asset'
 
 /**
- * [사본 로컬 데이터를 원본과 분리]
- * - 에디터의 PlayerPrefs(~/Library/Preferences/unity.<회사>.<제품>.plist)와 persistentDataPath 는
- *   회사 이름, 제품 이름으로 정해진다. 사본도 같은 이름이면 원본 에디터와 로그인 정보, 저장 파일을 같이 쓴다
- * - 원본 ProjectSettings.asset 의 productName 에 slot.suffix 를 붙여 사본에 쓴다. 다른 줄은 원본 그대로
+ * [사본의 PlayerPrefs 를 원본과 분리]
+ * - PlayerPrefs 파일(~/Library/Preferences/unity.<회사>.<제품>.plist)은 전용 홈을 줘도 실제 홈에 저장된다 (실측).
+ *   이름이 회사, 제품으로 정해지므로 제품 이름을 바꿔야 원본 에디터와 로그인 정보가 섞이지 않는다
+ * - 원본 ProjectSettings.asset 의 productName 에 슬롯 이름을 붙여 사본에 쓴다. 다른 줄은 원본 그대로
+ * - 0.3.0 은 ' (rt 이름)' 을 붙였다. 그때는 기기 ID 가 사용자 에디터와 같았으므로 저장된 로그인 정보를 이어받지 않게 다른 이름을 쓴다
  * - 반환값: 사본 파일을 바꿨으면 true
  */
 function isolateProduct(slot: Slot): boolean {
@@ -379,9 +463,10 @@ function isolateProduct(slot: Slot): boolean {
   const m = src.match(/^(\s*productName: )(.*)$/m)
   if (!m) throw new Error(`${PROJECT_SETTINGS} 에 productName 없음. 에디터의 Asset Serialization 이 Force Text 인지 확인`)
   const value = m[2].trimEnd()
-  const quoted = /^(['"]).*\1$/.test(value)
-  const isolated = quoted ? value.slice(0, -1) + slot.suffix + value.slice(-1) : value + slot.suffix
+  const quoted = /^(['"]).*\1$/.test(value), suffix = ` (unity-rt ${slot.name})`
+  const isolated = quoted ? value.slice(0, -1) + suffix + value.slice(-1) : value + suffix
   const text = src.replace(m[0], () => m[1] + isolated)
+  updateSlot(slot.name, { product: `${src.match(/^\s*companyName: (.*)$/m)?.[1].trimEnd()}/${value}` })
   const dst = join(slot.project, PROJECT_SETTINGS)
   if (existsSync(dst) && readFileSync(dst, 'utf8') === text) return false
   writeFileSync(dst, text)
@@ -505,11 +590,21 @@ function readSynced(slot: Slot): Synced {
   return { at: statSync(stamp).mtimeMs, files: text ? new Set(JSON.parse(text) as string[]) : undefined, time: 'ctimeMs' }
 }
 
+/**
+ * [폴더 안의 모든 파일]
+ * - links: 링크 폴더 안도 볼지. readdirSync 의 recursive 는 상위 폴더를 가리키는 링크가 둘이면 끝나지 않는다. find 는 순환을 건너뛴다
+ * - 반환값: root 기준 경로. .meta 는 뺀다
+ */
+async function filesIn(root: string, dirs: string[], links: boolean): Promise<string[]> {
+  const r = await run('find', [links ? '-L' : '-P', ...dirs.map(d => join(root, d)), '-type', 'f', '-print0'])
+  if (!r.ok && !r.stdout) throw new Error(`파일 목록을 읽지 못함: ${r.stderr.trim().split('\n')[0]}`)
+  return r.stdout.split('\0').filter(f => f && !f.endsWith('.meta')).map(f => f.slice(root.length + 1))
+}
+
 // from: 원본에서 온 파일만 들어 있는 폴더. 사본을 막 만들었으면 사본, 반영한 뒤면 원본
-function markSynced(slot: Slot, from: string): void {
-  const files = SYNC_DIRS.flatMap(d => readdirSync(join(from, d), { recursive: true, withFileTypes: true }))
-    .filter(e => !e.isDirectory() && !e.name.endsWith('.meta')).map(e => join(e.parentPath, e.name).slice(from.length + 1))
-  writeAtomic(join(slotDir(slot.name), SYNCED_FILE), JSON.stringify(files))
+async function markSynced(slot: Slot, from: string): Promise<void> {
+  writeAtomic(join(slotDir(slot.name), SYNCED_FILE), JSON.stringify(await filesIn(from, SYNC_DIRS, true)))
+  setStale(slot.name, false)
 }
 
 /**
@@ -570,8 +665,8 @@ export function parseRsync(output: string): Change[] {
   return changes
 }
 
-// rsync filter 에서 특수 문자로 읽히는 글자를 막는다
-const escapeRsync = (path: string) => path.replace(/[[\]*?\\]/g, '\\$&')
+// rsync filter 에서 특수 문자로 읽히는 글자를 막는다. 와일드카드가 없는 경로는 '\' 도 글자 그대로 비교한다 (실측)
+const escapeRsync = (path: string) => /[[*?]/.test(path) ? path.replace(/[[\]*?\\]/g, '\\$&') : path
 
 async function rsync(slot: Slot, dir: string, dryRun: boolean, keep: string[]): Promise<Change[]> {
   // .meta 는 지우지 않는다. 원본 에디터가 아직 안 만든 .meta 를 사본 에디터가 만들었을 수 있고, 지우면 매번 다시 임포트한다
@@ -614,9 +709,7 @@ async function changedInCopy(slot: Slot): Promise<string[]> {
   if (SYNC_DIRS.some(d => !existsSync(join(slot.source, d)))) {
     // 원본이 없어지면(worktree 삭제, 프로젝트 폴더가 없는 브랜치로 전환 등) 비교할 수 없다. 원본에서 온 그대로가 아닌 파일을 모두 고친 것으로 본다
     const own = [`Packages/${AGENT_PACKAGE}/`, 'Packages/manifest.json', 'Packages/packages-lock.json']
-    return ['Assets', 'Packages'].flatMap(d => readdirSync(join(slot.project, d), { recursive: true, withFileTypes: true }))
-      .filter(e => e.isFile() && !e.name.endsWith('.meta')).map(e => join(e.parentPath, e.name).slice(slot.project.length + 1))
-      .filter(p => !own.some(o => p.startsWith(o)) && mine(p))
+    return (await filesIn(slot.project, ['Assets', 'Packages'], false)).filter(p => !own.some(o => p.startsWith(o)) && mine(p))
   }
   const diff = (await Promise.all(SYNC_DIRS.map(d => rsync(slot, d, true, [])))).flat()
   return diff.map(c => c.path).filter(p => {
@@ -677,7 +770,7 @@ function newBackupDir(name: string): string {
  */
 export function editsHint(name: string, source?: string): string {
   const base = source && baseName(source)
-  const same = (n: string) => n === name || (base && (n === base || (n.startsWith(`${base}-`) && /^\d+$/.test(n.slice(base.length + 1)))))
+  const same = (n: string) => n === name || (base && isAutoName(n, base))
   const found = (existsSync(EDITS) ? readdirSync(EDITS) : []).filter(n => !n.startsWith('.') && same(n.normalize('NFC'))).flatMap(n => {
     const last = readdirSync(join(EDITS, n)).filter(d => !d.startsWith('.')).sort().at(-1)
     return last ? [join(EDITS, n, last)] : []
@@ -691,6 +784,7 @@ export function editsHint(name: string, source?: string): string {
  * - 사본에서 직접 고친 파일은 원본으로 되돌리고, 고친 내용은 보관 폴더에 남긴다. keep 이면 되돌리지 않는다
  * - manifest.json 은 원본 내용에 사본의 pipeline 항목만 더해 쓴다. 통째로 덮으면 pipeline 이 빠져 CLI 연결이 끊긴다
  * - packages-lock.json 은 사본 에디터가 다시 만든다
+ * - 실패할 수 있는 설정 파일부터 쓴다. 코드를 복사한 뒤 실패하면 그 코드를 다음부터 사본에서 고친 것으로 보고 옛 내용을 남긴다
  */
 export async function syncSlot(slot: Slot, keep: boolean): Promise<SyncResult> {
   const inCopy = await changedInCopy(slot)
@@ -700,10 +794,10 @@ export async function syncSlot(slot: Slot, keep: boolean): Promise<SyncResult> {
   const kept = keep ? edits : []
   writeFileSync(join(dir, IMPORT_FILE), '')
   const written: string[] = []
-  for (const d of SYNC_DIRS) written.push(...(await rsync(slot, d, false, kept)).map(c => c.path))
   if (await overrideManifest(slot)) written.push('Packages/manifest.json')
   if (isolateProduct(slot)) written.push(PROJECT_SETTINGS)
+  for (const d of SYNC_DIRS) written.push(...(await rsync(slot, d, false, kept)).map(c => c.path))
   setKept(slot.name, kept)
-  markSynced(slot, slot.source)
+  await markSynced(slot, slot.source)
   return { changed: written.filter(p => !inCopy.includes(p)), reverted: keep ? [] : edits, kept, backup, touched: [...written, ...kept] }
 }

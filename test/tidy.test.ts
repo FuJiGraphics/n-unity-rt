@@ -1,7 +1,7 @@
 // 사본을 지우고 다시 만들 때 고친 파일이 남고 원본이 그대로인지. Unity 없이 가짜 프로젝트로 시험한다
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, test } from 'node:test'
@@ -9,7 +9,7 @@ import { after, test } from 'node:test'
 const home = mkdtempSync(join(tmpdir(), 'unity-rt-tidy-'))
 process.env.UNITY_RT_HOME = join(home, '도구')
 const { stopReason } = await import('../src/life.ts')
-const { copyEdits, EDITS, editsHint, loadSlot, registerSlot, slotDir, slotExists, syncSlot, tryLockSlot } = await import('../src/slot.ts')
+const { assertSource, copyEdits, EDITS, editsHint, loadSlot, isStale, registerSlot, setProtected, setStale, slotDir, slotExists, slotsToReuse, syncSlot, tryLockSlot } = await import('../src/slot.ts')
 const { discardCopy, editedRecently, makeCopy, removeSlot, tidy } = await import('../src/tidy.ts')
 after(() => rmSync(home, { recursive: true, force: true }))
 
@@ -19,7 +19,7 @@ const later = () => new Promise(r => setTimeout(r, 20))
 const FILES = {
   'Assets/A.cs': 'a', 'Assets/A.cs.meta': 'guid: a', 'Assets/한글 폴더/나 [1].cs': 'b',
   'Packages/manifest.json': '{"dependencies":{"com.unity.pipeline":"1.1.0"}}', 'Packages/packages-lock.json': '{}',
-  'ProjectSettings/ProjectVersion.txt': 'v', 'ProjectSettings/ProjectSettings.asset': '  productName: 게임\n',
+  'ProjectSettings/ProjectVersion.txt': 'v', 'ProjectSettings/ProjectSettings.asset': '  companyName: 회사\n  productName: 게임\n',
 }
 
 /** 원본과, 그 원본을 방금 복사한 슬롯을 만든다 */
@@ -28,7 +28,7 @@ async function fake(name: string, prepare?: (source: string) => void): Promise<{
   rmSync(source, { recursive: true, force: true })
   for (const [p, text] of Object.entries(FILES)) write(join(source, p), text)
   prepare?.(source)
-  write(join(slotDir(name), 'slot.json'), JSON.stringify({ name, source, project, editorVersion: 'v', suffix: ' (rt)', created: false }))
+  write(join(slotDir(name), 'slot.json'), JSON.stringify({ name, source, project, editorVersion: 'v', created: false }))
   await makeCopy(name)
   await later()
   return { source, project }
@@ -285,8 +285,113 @@ test('Unity 는 20분, 사본은 2시간 뒤에 정리한다', async () => {
   assert.equal(await ask(200, true), 'editor') // 켜져 있으면 끄기부터
 })
 
-test('쓰는 중인 슬롯은 정리하지 않는다', async () => {
+/** 이미 있는 원본으로 슬롯을 하나 더 만든다 */
+async function another(name: string, source: string): Promise<void> {
+  write(join(slotDir(name), 'slot.json'), JSON.stringify({ name, source, project: join(slotDir(name), 'project'), editorVersion: 'v', created: false }))
+  await makeCopy(name)
+}
+const usedAgo = (name: string, hours: number) => { const f = join(slotDir(name), 'used'), t = Date.now() / 1000 - hours * 3600; write(f, ''); utimesSync(f, t, t) }
+const removed = async (now: boolean) => (await tidy(now)).filter(t => t.removed).map(t => t.name.normalize('NFC')).sort()
+
+test('다음에 쓸 사본은 프로젝트마다 하나를 14일 동안 둔다', async () => {
+  rmSync(join(home, '도구/slots'), { recursive: true, force: true })
+  const { source } = await fake('게임')
+  await another('게임-2', source); await another('게임-3', source)
+  // 기본 이름은 가장 오래 쓰지 않았어도 남긴다. open 이 그 이름부터 고른다
+  usedAgo('게임', 5); usedAgo('게임-2', 3); usedAgo('게임-3', 1)
+  assert.deepEqual(slotsToReuse(realpathSync(source)), ['게임', '게임-3', '게임-2'])
+  assert.deepEqual(await removed(false), ['게임-2'])
+  usedAgo('게임-3', 3)
+  assert.deepEqual(await removed(false), ['게임-3'])
+  usedAgo('게임', 13 * 24)
+  assert.deepEqual(await removed(false), [])
+  usedAgo('게임', 15 * 24)
+  assert.deepEqual(await removed(false), ['게임'])
+
+  // 기본 이름이 없으면 가장 최근에 쓴 것
+  await another('게임-2', source); await another('확인용', source)
+  usedAgo('게임-2', 3); usedAgo('확인용', 4)
+  assert.deepEqual(await removed(false), ['확인용'])
+  // 원본이 없어지면 다시 쓸 일이 없다
+  rmSync(source, { recursive: true })
+  assert.deepEqual(await removed(false), ['게임-2'])
+})
+
+test('추가 git worktree 의 사본은 2시간만 둔다', async () => {
+  rmSync(join(home, '도구/slots'), { recursive: true, force: true })
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', '-c', 'protocol.file.allow=always', ...args], { cwd, stdio: 'pipe' })
+  const repo = join(home, '저장소')
+  write(join(repo, 'client/a.txt'), 'a')
+  git(repo, 'init', '-q'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'a')
+  git(repo, 'worktree', 'add', '-q', '--detach', join(repo, '.wt/작업 1'))
+  const outer = join(home, '바깥 저장소')
+  mkdirSync(outer); git(outer, 'init', '-q'); git(outer, 'submodule', '--quiet', 'add', repo, 'game')
+  // Unity 프로젝트가 저장소의 하위 폴더인 경우로 본다
+  for (const [name, dir] of [['주 폴더', repo], ['추가 폴더', join(repo, '.wt/작업 1')], ['서브모듈', join(outer, 'game')]]) {
+    const { source } = await fake(name)
+    cpSync(source, join(dir, 'client'), { recursive: true })
+    const file = join(slotDir(name), 'slot.json')
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(read(file)), source: join(dir, 'client') }))
+    usedAgo(name, 3)
+  }
+  assert.deepEqual(await removed(false), ['추가 폴더'])
   rmSync(join(home, '도구/slots'), { recursive: true })
+})
+
+test('삭제 방지를 켠 사본은 끄기 전까지 지우지 않는다', async () => {
+  const { source } = await fake('보호')
+  await another('다른 계정', source)
+  for (const n of ['보호', '다른 계정']) { usedAgo(n, 24 * 365); await setProtected(n, true) }
+  assert.deepEqual([await removed(false), await removed(true)], [[], []])
+  await assert.rejects(removeSlot('보호'), /삭제 방지/)
+  // 이름을 붙여 따로 보호한 사본은 이름 없이 열 때 고르지 않는다
+  assert.deepEqual(slotsToReuse(realpathSync(source)), ['보호'])
+  for (const n of ['보호', '다른 계정']) await setProtected(n, false)
+  assert.deepEqual(await removed(false), ['다른 계정', '보호'])
+})
+
+test('지우는 중에 삭제 방지를 켜도 사본이 남는다', async () => {
+  const { source, project } = await fake('겹침')
+  write(join(project, 'Assets/A.cs'), '고침')
+  for (const work of [() => discardCopy('겹침'), () => removeSlot('겹침')]) {
+    const removing = work()
+    await setProtected('겹침', true)
+    await assert.rejects(removing, /삭제 방지/)
+    assert.equal(loadSlot('겹침').created, true)
+    assert.equal(read(join(project, 'Assets/A.cs')), '고침')
+    await setProtected('겹침', false)
+  }
+  // 삭제 방지를 모르는 이전 버전은 폴더를 통째로 옮겨 지운다
+  await setProtected('겹침', true)
+  assert.throws(() => renameSync(slotDir('겹침'), join(home, '옮김')), /EACCES/)
+  await setProtected('겹침', false)
+  await removeSlot('겹침')
+  rmSync(source, { recursive: true })
+})
+
+test('자동으로 붙은 이름은 삭제 방지를 켜도 다음 open 이 다시 쓴다', async () => {
+  rmSync(join(home, '도구/slots'), { recursive: true, force: true })
+  const { source } = await fake('게임')
+  await another('게임-2', source); await another('계정B', source)
+  for (const n of ['게임', '게임-2', '계정B']) await setProtected(n, true)
+  // 이름을 지어 연 것만 빠진다. 사용자가 따로 쓰는 것이다
+  assert.deepEqual(slotsToReuse(realpathSync(source)), ['게임', '게임-2'])
+  for (const n of ['게임', '게임-2', '계정B']) await setProtected(n, false)
+  rmSync(join(home, '도구/slots'), { recursive: true })
+})
+
+test('켜지 못한 사본은 다음에 쓸 사본으로 남기지 않는다', async () => {
+  const { source } = await fake('게임')
+  usedAgo('게임', 3)
+  assert.deepEqual(await removed(false), [])
+  const file = join(slotDir('게임'), 'slot.json')
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(read(file)), failed: { at: 0, title: '', hint: '', detail: '' } }))
+  assert.deepEqual(await removed(false), ['게임'])
+  rmSync(source, { recursive: true })
+})
+
+test('쓰는 중인 슬롯은 정리하지 않는다', async () => {
+  rmSync(join(home, '도구/slots'), { recursive: true, force: true })
   const old = (name: string) => utimesSync(join(slotDir(name), 'used'), 1e9, 1e9)
   for (const n of ['방금 씀', '오래됨', '작업 중', '고치는 중']) { await fake(n); write(join(slotDir(n), 'used'), '') }
   for (const n of ['오래됨', '작업 중', '고치는 중']) old(n)
@@ -295,7 +400,6 @@ test('쓰는 중인 슬롯은 정리하지 않는다', async () => {
   const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', 'rt.ts'], { stdio: 'ignore' })
   write(join(slotDir('작업 중'), 'rt.lock'), String(holder.pid))
   write(join(EDITS, '.DS_Store'), '') // Finder 로 연 폴더
-  const removed = async (now: boolean) => (await tidy(now)).filter(t => t.removed).map(t => t.name.normalize('NFC')).sort()
   assert.deepEqual(await removed(false), ['오래됨'])
   assert.deepEqual(await removed(true), ['고치는 중', '방금 씀'])
   holder.kill()
@@ -334,4 +438,91 @@ test('슬롯을 지운 뒤 푸는 잠금은 새 슬롯의 잠금을 건드리지
   write(join(slotDir('잠금'), 'rt.lock'), '다른 rt')
   unlock()
   assert.equal(read(join(slotDir('잠금'), 'rt.lock')), '다른 rt')
+})
+
+test('폴더 이름이 같은 다른 프로젝트의 슬롯은 쓰지 않는다', async () => {
+  const { source } = await fake('같은 이름')
+  assertSource('같은 이름', realpathSync(source))
+  const other = join(home, '다른 곳', '같은 이름')
+  cpSync(source, other, { recursive: true })
+  assert.throws(() => assertSource('같은 이름', realpathSync(other)), /다른 프로젝트/)
+})
+
+// ---------------- 원본 반영 ----------------
+
+test('원본 설정 파일이 깨져 반영에 실패해도, 고친 뒤에는 최신 코드가 들어간다', async () => {
+  const { source, project } = await fake('깨짐')
+  const manifest = read(join(source, 'Packages/manifest.json'))
+  write(join(source, 'Packages/manifest.json'), '<<<<<<< HEAD')
+  write(join(source, 'Assets/A.cs'), '2판')
+  await assert.rejects(syncSlot(loadSlot('깨짐'), true))
+  write(join(source, 'Packages/manifest.json'), manifest)
+  write(join(source, 'Assets/A.cs'), '3판')
+  const r = await syncSlot(loadSlot('깨짐'), true)
+  assert.deepEqual([r.changed, r.kept, read(join(project, 'Assets/A.cs'))], [['Assets/A.cs'], [], '3판'])
+})
+
+test('특수 문자가 든 이름의 고친 파일도 남긴다', async () => {
+  const names = ['x] y.cs', 'back\\slash.cs', 'a[1].cs', 'q?.cs', 's*.cs', 'b\\[1].cs']
+  const { project } = await fake('특수', source => { for (const n of names) write(join(source, 'Assets', n), '원본') })
+  for (const n of names) write(join(project, 'Assets', n), '고친 내용')
+  const r = await syncSlot(loadSlot('특수'), true)
+  assert.deepEqual(r.kept.sort(), names.map(n => `Assets/${n}`).sort())
+  for (const n of names) assert.equal(read(join(project, 'Assets', n)), '고친 내용', n)
+})
+
+test('읽기 전용 프로젝트도 사본을 만들고 반영한다', async () => {
+  const { source, project } = await fake('읽기 전용', source => { for (const p of Object.keys(FILES)) chmodSync(join(source, p), 0o444) })
+  assert.match(read(join(project, 'ProjectSettings/ProjectSettings.asset')), /unity-rt 읽기 전용/)
+  rmSync(join(source, 'Assets/A.cs'))
+  write(join(source, 'Assets/A.cs'), '새 코드')
+  await syncSlot(loadSlot('읽기 전용'), false)
+  assert.equal(read(join(project, 'Assets/A.cs')), '새 코드')
+})
+
+test('상위 폴더를 가리키는 링크가 여러 개여도 끝난다', { timeout: 20_000 }, async () => {
+  const { source, project } = await fake('순환', source => {
+    mkdirSync(join(source, 'Packages/도구/Tools~'), { recursive: true })
+    for (const n of ['가', '나', '다']) symlinkSync('..', join(source, 'Packages/도구/Tools~', n))
+  })
+  write(join(project, 'Assets/B.cs'), '새 파일')
+  assert.deepEqual((await syncSlot(loadSlot('순환'), true)).kept, ['Assets/B.cs'])
+  rmSync(source, { recursive: true })
+  assert.deepEqual(await copyEdits(loadSlot('순환')), ['Assets/B.cs'])
+})
+
+// ---------------- 명령 ----------------
+
+/** 명령을 실행하고 출력을 모두 돌려준다. Unity 를 켜기 전에 끝나는 것만 시험한다 */
+function rt(...args: string[]): { ok: boolean, text: string } {
+  const r = spawnSync(process.execPath, [join(import.meta.dirname, '../bin/rt.ts'), ...args], { encoding: 'utf8', timeout: 20_000 })
+  return { ok: r.status === 0, text: r.stdout + r.stderr }
+}
+
+test('열다가 끊긴 사본은 원본을 반영하기 전까지 쓰지 못한다', async () => {
+  await fake('끊김')
+  setStale('끊김', true)
+  for (const command of [['play', '끊김'], ['sync', '끊김', '--keep'], ['restart', '끊김']]) assert.match(rt(...command).text, /먼저 열기: unity-rt open 끊김/)
+  await syncSlot(loadSlot('끊김'), false)
+  assert.equal(isStale('끊김'), false)
+})
+
+test('빈 이름으로 지우면 실패하고 아무것도 지우지 않는다', async () => {
+  await fake('남길 것')
+  assert.deepEqual([rt('clean', '').ok, slotExists('남길 것')], [false, true])
+})
+
+test('공식 명령에 다른 프로젝트 경로를 주지 못한다', async () => {
+  await fake('경로')
+  for (const args of [['--project-path=/원본'], ['--project-path', '/원본']]) assert.match(rt('unity', '경로', 'editor', 'play', ...args).text, /--project-path 는 rt 가 붙임/)
+})
+
+test('지운 사본의 메모를 보고 지운다', async () => {
+  await fake('메모')
+  assert.match(rt('memo', '메모', '시험용 계정 1').text, /시험용 계정 1/)
+  await removeSlot('메모')
+  assert.match(rt('memo', '메모').text, /시험용 계정 1/)
+  assert.match(rt('memo', '메모', '다른 글').text, /지운 사본이라/)
+  assert.match(rt('memo', '메모', '').text, /메모 없음/)
+  assert.match(rt('memo').text, /메모 없음/)
 })

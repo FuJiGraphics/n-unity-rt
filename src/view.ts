@@ -7,10 +7,11 @@ import { createServer, type IncomingMessage, request, type ServerResponse } from
 import { join } from 'node:path'
 import { type AgentReply, type AgentState, agentPort, askAgent, type CommandReply, tellAgent } from './agent.ts'
 import { ROOT, VERSION } from './files.ts'
-import { isOpening, liveOwners, ownersGone, stopReason } from './life.ts'
+import { copyExpired, isOpening, liveOwners, ownersGone, stopReason } from './life.ts'
+import { readMemo } from './memo.ts'
 import { decide, REFUSED_LIMIT_MS, type Verdict } from './phase.ts'
 import { begin, type Entry, type Kind, readRecent, summarize } from './recent.ts'
-import { loadSlot, markUsed, type Slot, slotDir, stopEditor, tryLockSlot, updateSlot, verifySlotPorts } from './slot.ts'
+import { isProtected, loadSlot, markUsed, setProtected, type Slot, slotDir, stopEditor, tryLockSlot, updateSlot, verifySlotPorts } from './slot.ts'
 import { freePort, isAlive, sleep, terminate } from './sys.ts'
 import { discardCopy, editedRecently, emptyTrash, removeSlot } from './tidy.ts'
 
@@ -58,7 +59,7 @@ export async function spawnViewer(slot: Slot): Promise<Slot> {
     child.on('exit', () => { exited = true })
     for (let i = 0; i < 100 && !exited; i++) {
       const info = await viewerInfo({ ...slot, viewerPort: port }, 500)
-      if (info?.pid === child.pid) return updateSlot(slot.name, { viewerPid: child.pid, viewerPort: port, viewerRt: VERSION })
+      if (info?.pid === child.pid) return updateSlot(slot.name, { viewerPid: child.pid, viewerPort: port })
       await sleep(60)
     }
     if (!exited) terminate(child.pid!)
@@ -87,6 +88,7 @@ const ACTIONS: Record<string, { kind: Kind, text: string }> = {
   play: { kind: 'play', text: '게임 시작' }, stop: { kind: 'stop', text: '게임 정지' }, pause: { kind: 'pause', text: '일시정지' },
   resume: { kind: 'resume', text: '계속' }, step: { kind: 'step', text: '다음 프레임' },
   mute: { kind: 'mute', text: '소리 끄기' }, unmute: { kind: 'unmute', text: '소리 켜기' },
+  protect: { kind: 'protect', text: '삭제 방지 켜기' }, unprotect: { kind: 'unprotect', text: '삭제 방지 끄기' },
 }
 // 페이지는 0.5초마다 상태를 묻는다. 가려진 탭은 브라우저가 1분에 한 번까지 늦춘다
 const VISIBLE_MS = 5000, TAB_MS = 90_000
@@ -193,9 +195,10 @@ export async function serveViewer(name: string, port: number): Promise<void> {
     return {
       app: 'unity-rt', slot: name, pid: process.pid, version: VERSION, closing: !!closing, tabs: openTabs(), uptimeMs: Date.now() - startedAt,
       now: Date.now(), ...verdict, since,
-      usualMs: slot.lastStartMs, screen: hadFrame, notice,
+      usualMs: slot.lastStartMs, screen: hadFrame, notice, protected: isProtected(name),
+      memo: readMemo(slot),
       canWake: (verdict.phase === 'off' || verdict.phase === 'failed') && !editorAlive && !closing,
-      game: s && { playing: s.isPlaying, paused: s.isPaused, frame: s.frame, cameras: s.cameras, muted: s.muted, screenError: s.screenError, width: s.width, height: s.height },
+      game: s && { playing: s.isPlaying, paused: s.isPaused, frame: s.frame, cameras: s.cameras, muted: s.muted, screenError: s.screenError, deviceIdError: s.deviceIdError, width: s.width, height: s.height },
       recent: summarize(recent, running, 12),
     }
   }
@@ -219,7 +222,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
   let rounds = 0, tendedAt = Date.now()
   /**
    * [자동으로 끄고 지우기]
-   * - 에디터를 먼저 끄고, 더 오래 쓰지 않으면 사본을 지운다
+   * - 에디터를 먼저 끄고, 더 오래 쓰지 않으면 사본을 지운다. 남겨 둘 사본(copyLife)이면 이 서버만 끝난다
    * - 쓰던 세션이 살아 있으면 사본만 지우고 기다린다. 다시 쓰면 고친 파일까지 넣어 새로 만든다
    */
   async function tend(): Promise<void> {
@@ -234,8 +237,8 @@ export async function serveViewer(name: string, port: number): Promise<void> {
     const hung = () => editorAlive && last && refusedAt > 0 && Date.now() - refusedAt > REFUSED_LIMIT_MS
     const decideStop = async () => hung() ? { what: 'editor' as const, why: 'Unity 가 응답하지 않아 껐어요.' } : stopReason(name, editorAlive, watching(), goneAt)
     const due = await decideStop()
-    // 사본을 이미 지웠으면 쓰던 세션이 끝나기만 기다린다
-    const nothing = due?.what === 'copy' && !slot.created && (await liveOwners(name)).length > 0
+    // 사본을 이미 지웠거나 남겨 둘 것이면 쓰던 세션이 끝나기만 기다린다
+    const nothing = due?.what === 'copy' && (!slot.created || !copyExpired(slot)) && (await liveOwners(name)).length > 0
     // 컴파일, Play 뒤에 패키지가 프로세스를 다시 띄울 수 있어 포트는 계속 확인한다
     const checkPorts = editorAlive && ++rounds % 4 === 0
     if ((!due || nothing) && !checkPorts) return
@@ -254,8 +257,9 @@ export async function serveViewer(name: string, port: number): Promise<void> {
       if (reason.what === 'editor') { log(reason.why); await stopEditor(name, reason.why); return }
       if (await editedRecently(now)) { markUsed(name); return }
       log(reason.why)
-      if (live === 0) await close(now.stopped?.why ?? reason.why, () => removeSlot(name))
-      else if (now.created) await discardCopy(name)
+      const expired = copyExpired(now)
+      if (live === 0) await close(now.stopped?.why ?? reason.why, expired ? () => removeSlot(name) : undefined)
+      else if (now.created && expired) await discardCopy(name)
       emptyTrash()
     } finally { unlock() }
   }
@@ -295,6 +299,12 @@ export async function serveViewer(name: string, port: number): Promise<void> {
     if (kind === 'play' && slot.leftOut) return { ok: false, error: 'AI 가 넣은 임시 코드가 일부 빠졌어요. 채팅에서 이어서 시키세요' }
     markUsed(name)
     const end = begin(name, 'user', kind, text)
+    if (kind === 'protect' || kind === 'unprotect') {
+      await setProtected(name, kind === 'protect')
+      end()
+      recent = readRecent(name)
+      return { ok: true }
+    }
     const r = await tellAgent(slot, action)
     end(!r.ok)
     recent = readRecent(name)

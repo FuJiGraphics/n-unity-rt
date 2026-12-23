@@ -1,16 +1,18 @@
-// 안 쓰는 사본 지우기. 사본은 쓰는 동안만 두고, 사용자가 정리하지 않는다
-// - 마지막으로 쓰고 COPY_MS 가 지나면 화면 서버가 지운다 (view.ts 의 tend)
+// 안 쓰는 사본 지우기. 사용자가 정리하지 않는다
+// - 두는 시간은 life.ts 의 copyLife 가 정한다. 다음에 쓸 사본은 프로젝트마다 하나를 남기고, 삭제 방지를 켠 것은 지우지 않는다
+// - 시간이 지나면 화면 서버가 지운다 (view.ts 의 tend)
 //   1. 쓰던 세션이 살아 있음: 사본만 지운다 (discardCopy). 다시 쓰면 고친 파일까지 넣어 새로 만든다
 //   2. 쓰던 세션이 모두 끝남: 슬롯을 통째로 지운다 (removeSlot)
-// - 컴퓨터가 꺼지는 등으로 지우지 못한 것은 다음에 Unity 를 켤 때 지운다 (tidy)
+// - 화면 서버가 이미 끝난 것은 다음에 Unity 를 켤 때 지운다 (tidy)
 // - 사본에서 고친 파일은 지우기 전에 항상 보관한다
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ROOT, RT_HOME, writeAtomic } from './files.ts'
-import { COPY_MS, isBusy, liveOwners } from './life.ts'
-import { backupFiles, copyEdits, copyFiles, createCopy, EDITS, lastUsed, loadSlot, notFolderAbove, setKept, type Slot, slotDir, slotExists, slotNames, sourceChanges, tryLockSlot, updateSlot } from './slot.ts'
+import { COPY_MS, copyExpired, copyLife, isBusy, liveOwners } from './life.ts'
+import { backupFiles, copyEdits, copyFiles, createCopy, EDITS, isProtected, loadSlot, notFolderAbove, setKept, type Slot, slotDir, slotExists, slotNames, sourceChanges, tryLockSlot, updateSlot } from './slot.ts'
+import { homeDir } from './home.ts'
 import { findSession, isAlive } from './sys.ts'
 import { stopViewer, viewerAlive } from './view.ts'
 
@@ -61,6 +63,8 @@ export async function discardCopy(name: string): Promise<void> {
   rmSync(savedDir(name), { recursive: true, force: true })
   await copyFiles(edits, slot.project, savedDir(name))
   const changed = sourceChanges(slot)
+  // 보관하는 사이 삭제 방지를 켰을 수 있다. 여기부터 옮길 때까지는 끊기지 않는다
+  assertRemovable(name)
   writeAtomic(savedFile(name), JSON.stringify(edits.map((path): Saved => ({ path, original: changed(path) ? 'changed' : originalHash(slot, path) }))))
   updateSlot(name, { created: false, lastStartMs: undefined })
   moveToTrash(slot.project)
@@ -106,12 +110,17 @@ function clearSaved(name: string): void {
   rmSync(savedDir(name), { recursive: true, force: true })
 }
 
+export function assertRemovable(name: string): void {
+  if (isProtected(name)) throw new Error(`삭제 방지가 켜져 있어 지우지 않음: ${name}. 끄기: unity-rt unprotect ${name}`)
+}
+
 /**
  * [슬롯을 통째로 지우기]
  * - 잠금 안에서, 에디터가 꺼진 뒤에 부른다. 로그인 정보와 게임 저장 파일은 이름별로 남는다 (작고, 다시 로그인하지 않아도 된다)
  * - 반환값: 사본에서 고친 파일을 보관한 폴더
  */
 export async function removeSlot(name: string): Promise<string | undefined> {
+  assertRemovable(name)
   const slot = loadSlot(name)
   const backup = slot.created ? await backupFiles(name, await copyEdits(slot), slot.project) : await archiveSaved(name)
   // 0.2.0 은 sync 로 되돌린 파일을 슬롯 폴더 안에 보관했다
@@ -120,7 +129,12 @@ export async function removeSlot(name: string): Promise<string | undefined> {
     mkdirSync(join(EDITS, name), { recursive: true })
     for (const d of readdirSync(old)) renameSync(join(old, d), join(EDITS, name, d))
   }
+  // 보관하는 사이 화면에서 삭제 방지를 켰을 수 있다
+  assertRemovable(name)
   moveToTrash(slotDir(name))
+  // 내려받은 에셋 번들 등 다시 만들 수 있고 큰 것만 지운다
+  const caches = join(homeDir(name), 'Library', 'Caches')
+  if (existsSync(caches)) moveToTrash(caches)
   return backup
 }
 
@@ -139,7 +153,7 @@ export type Tidied = { name: string, removed: boolean, why?: string, backup?: st
 /**
  * [슬롯 하나 정리]
  * - 쓰는 세션이 있거나, 켜져 있거나, 명령이 도는 중이면 두고 이유를 돌려준다
- * - now 가 아니면(자동) 화면 서버가 살아 있는 슬롯은 그 서버에 맡기고, 오래 쓰지 않은 것만 지운다
+ * - now 가 아니면(자동) 화면 서버가 살아 있는 슬롯은 그 서버에 맡기고, 두는 시간(copyLife)이 지난 것만 지운다
  * - 반환값: 다른 프로세스가 먼저 지웠으면 undefined
  */
 async function tidySlot(name: string, now: boolean): Promise<Tidied | undefined> {
@@ -150,15 +164,16 @@ async function tidySlot(name: string, now: boolean): Promise<Tidied | undefined>
     const slot = loadSlot(name), me = await findSession()
     const [on, viewer, owners, busy] = await Promise.all([isAlive(slot.editorPid, slot.project), viewerAlive(slot), liveOwners(name), isBusy(name)])
     if (on || busy) return { name, removed: false, why: '켜져 있음' }
-    const idle = Date.now() - lastUsed(name) > COPY_MS && !await editedRecently(slot)
+    if (isProtected(name)) return { name, removed: false, why: '삭제 방지가 켜져 있음' }
+    const idle = copyExpired(slot) && !await editedRecently(slot)
     if (owners.length > 0) {
       if (!viewer && idle && slot.created) {
         await discardCopy(name)
         return { name, removed: false, why: '쓰는 세션이 있어 사본만 지움. 다시 쓰면 새로 만듦' }
       }
-      return { name, removed: false, why: owners.some(o => o.pid === me?.pid) ? `이 세션이 쓰는 중. 지우기: unity-rt close ${name}` : '다른 세션이 쓰는 중' }
+      return { name, removed: false, why: owners.some(o => o.pid === me?.pid) ? `이 세션이 쓰는 중. 지우기: unity-rt clean ${name}` : '다른 세션이 쓰는 중' }
     }
-    if (!now && (viewer || !idle)) return { name, removed: false, why: '곧 자동으로 지워짐' }
+    if (!now && (viewer || !idle)) return { name, removed: false, why: copyLife(slot) > COPY_MS ? '다음에 쓸 사본이라 남겨 둠' : '곧 자동으로 지워짐' }
     await stopViewer(slot)
     return { name, removed: true, backup: await removeSlot(name) }
   } catch (e) {
@@ -184,10 +199,7 @@ export async function tidy(now: boolean): Promise<Tidied[]> {
  */
 function clearOldEdits(): void {
   const folders = (dir: string) => existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => join(dir, e.name)) : []
-  for (const dir of folders(EDITS)) {
-    for (const d of folders(dir)) if (Date.now() - (statSync(d, { throwIfNoEntry: false })?.ctimeMs ?? Infinity) > EDITS_KEEP_MS) rmSync(d, { recursive: true, force: true })
-    if (existsSync(dir) && readdirSync(dir).length === 0) rmdirSync(dir)
-  }
+  for (const d of folders(EDITS).flatMap(folders)) if (Date.now() - (statSync(d, { throwIfNoEntry: false })?.ctimeMs ?? Infinity) > EDITS_KEEP_MS) rmSync(d, { recursive: true, force: true })
 }
 
 /**

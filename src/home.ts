@@ -1,0 +1,87 @@
+// 사본 Unity 를 다른 컴퓨터에서 켠 것처럼 분리: 전용 홈, 전용 에디터 설정, 밖에 쓰기 금지
+import { existsSync, lstatSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { RT_HOME } from './files.ts'
+import { run } from './sys.ts'
+
+// 실제 홈과 같이 쓰는 폴더. 라이선스가 없으면 켜지지 않고, 패키지와 컴파일 캐시(내용 해시별 저장)가 없으면 몇 GB 를 다시 받는다
+const SHARED = ['Library/Unity', 'Library/Caches/com.unity3d.UnityEditor']
+// 읽기만 하는 설정. Git 주소의 패키지와 인증이 필요한 패키지 저장소에 쓴다. HTTPS 인증 정보는 키체인에 있어 gitLogin 이 맡는다
+const CONFIG = ['.gitconfig', '.ssh', '.npmrc', '.upmconfig.toml']
+
+/**
+ * [사본 전용 홈 폴더]
+ * - 슬롯 폴더 밖에 이름별로 둔다. 사본을 지워도 저장 파일이 로그인 정보(PlayerPrefs)와 함께 남아야 한다
+ */
+export function homeDir(name: string): string {
+  return join(RT_HOME, 'homes', name)
+}
+
+async function makeHome(name: string, real: string): Promise<string> {
+  const home = homeDir(name)
+  mkdirSync(home, { recursive: true })
+  for (const p of SHARED) mkdirSync(join(real, p), { recursive: true })
+  for (const p of [...SHARED, ...CONFIG].filter(p => existsSync(join(real, p)))) {
+    mkdirSync(dirname(join(home, p)), { recursive: true })
+    if (!lstatSync(join(home, p), { throwIfNoEntry: false })) symlinkSync(join(real, p), join(home, p))
+  }
+  await makeKeychain(realpathSync(home))
+  return realpathSync(home)
+}
+
+/**
+ * [사본 전용 키체인]
+ * - Firebase Auth 등이 로그인 정보를 저장한다. 사용자 키체인을 같이 쓰면 사본에서 로그아웃할 때 사용자 에디터의 로그인도 지워진다
+ * - 홈에 키체인이 없거나 잠겨 있으면 저장할 때 사용자 화면에 창이 뜬다 (실측). 켤 때마다 풀어 둔다. Mac 을 다시 켜면 잠긴다
+ */
+async function makeKeychain(home: string): Promise<void> {
+  const file = join(home, 'Library', 'Keychains', 'unity-rt.keychain-db')
+  const security = async (...args: string[]) => {
+    const r = await run('/usr/bin/security', [...args, file], { env: { ...process.env, HOME: home } })
+    if (!r.ok) throw new Error(`사본용 키체인 준비 실패 (${args[0]}): ${r.stderr.trim()}`)
+  }
+  if (!existsSync(file)) {
+    mkdirSync(dirname(file), { recursive: true })
+    mkdirSync(join(home, 'Library', 'Preferences'), { recursive: true })
+    await security('create-keychain', '-p', '')
+  }
+  // 이 설정은 HOME 아래에 저장돼 사용자 설정은 그대로다 (실측). 이름을 login 으로 하면 지정하지 않아도 되지만 풀리지 않는다
+  await security('list-keychains', '-s')
+  await security('default-keychain', '-s')
+  await security('unlock-keychain', '-p', '')
+  await security('set-keychain-settings') // 시간이 지나도 잠그지 않는다
+}
+
+/**
+ * [HTTPS Git 인증]
+ * - 비공개 Git 패키지를 받을 때 필요하다. 조회(get)만 사용자 홈에서 한다. 저장과 삭제는 넘기지 않아 사용자 키체인은 바뀌지 않는다
+ */
+function gitLogin(real: string): NodeJS.ProcessEnv {
+  const helper = `!f() { test "$1" != get || env -u GIT_CONFIG_COUNT -u CFFIXED_USER_HOME HOME='${real}' git credential fill; }; f`
+  return { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '', GIT_CONFIG_KEY_1: 'credential.helper', GIT_CONFIG_VALUE_1: helper }
+}
+
+/**
+ * [분리해서 켜는 명령]
+ * - HOME, CFFIXED_USER_HOME: 세이브 폴더(persistentDataPath), 캐시, SDK 저장 파일, 키체인이 전용 홈으로 간다.
+ *   Firestore 처럼 저장 파일을 한 프로세스만 열 수 있는 SDK 는 같은 홈을 쓰면 나중에 연 Unity 가 죽는다 (실측)
+ * - -useTestPrefs: EditorPrefs 를 com.unity3d.Unity_AutomatedTest 에 저장한다. 없으면 사용자 에디터의 '마지막 프로젝트' 등이 바뀐다 (실측)
+ * - 샌드박스: 사본, 전용 홈, 임시 폴더, 같이 쓰는 폴더에만 쓸 수 있다. 다른 프로그램 끄기, 앱 열기와 조종, 클립보드도 막는다. 하위 프로세스에도 적용된다
+ * - VBCSCompiler 금지: C# 컴파일 서버는 같은 Unity 버전의 모든 에디터가 하나를 같이 쓴다. 샌드박스 안에서 켜진 서버에
+ *   사용자 에디터가 붙으면 원본 폴더에 쓰지 못해 사용자 쪽 컴파일이 실패한다 (실측). 막으면 csc 가 서버 없이 스스로 컴파일한다
+ * - PlayerPrefs 는 macOS 가 홈과 무관하게 한 곳에 저장한다. 제품 이름으로 나눈다 (slot.ts isolateProduct)
+ */
+export async function isolatedCommand(name: string, dir: string, source: string, bin: string, args: string[]): Promise<{ cmd: string, args: string[], env: NodeJS.ProcessEnv }> {
+  const real = realpathSync(homedir()), home = await makeHome(name, real)
+  const paths = (list: string[]) => list.map(p => `(subpath ${JSON.stringify(p)})`).join(' ')
+  // 뒤에 있는 규칙이 앞의 규칙보다 우선한다. 원본이 임시 폴더 안에 있어도 막히도록 원본 금지를 따로 둔다
+  const profile = ['(version 1)', '(allow default)', '(deny file-write*)',
+    `(allow file-write* ${paths(['/dev', '/private/tmp', '/private/var/tmp', '/private/var/folders'])})`,
+    `(deny file-write* ${paths([realpathSync(source)])})`,
+    `(allow file-write* ${paths([realpathSync(dir), home, ...SHARED.map(p => realpathSync(join(real, p)))])})`,
+    '(deny file-read* (regex #"/VBCSCompiler[.]dll$"))',
+    '(deny signal)', '(allow signal (target same-sandbox))',
+    '(deny lsopen)', '(deny appleevent-send)', '(deny mach-lookup (global-name "com.apple.pasteboard.1"))'].join('\n')
+  return { cmd: '/usr/bin/sandbox-exec', args: ['-p', profile, bin, '-useTestPrefs', ...args], env: { ...process.env, ...gitLogin(real), HOME: home, CFFIXED_USER_HOME: home } }
+}

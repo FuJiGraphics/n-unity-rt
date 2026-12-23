@@ -1,7 +1,7 @@
 // 게임 조작, 코드 반영. 목표 상태가 될 때까지 기다린 뒤 결과를 돌려준다
 import { join } from 'node:path'
 import { agentPort, type AgentState, askAgent, tellAgent } from './agent.ts'
-import { clearImportPending, importPending, pipelineReady, type Slot, slotDir, type SyncResult, syncSlot } from './slot.ts'
+import { clearImportPending, importPending, pipelineReady, pipelineStarted, type Slot, slotDir, type SyncResult, syncSlot } from './slot.ts'
 import { REFUSED_LIMIT_MS } from './phase.ts'
 import { isAlive, sleep } from './sys.ts'
 import { cliError, unity } from './unity.ts'
@@ -27,29 +27,39 @@ async function waitState(slot: Slot, what: string, timeoutMs: number, done: (s: 
   throw new Error(`${Math.round(timeoutMs / 1000)}초 동안 기다렸지만 아직 ${what} 중. 실패한 것은 아니며 계속 진행될 수 있음 (${seen ? describe(seen) : '에디터 응답 없음'})`)
 }
 
+const PLAY_STUCK_MS = 60_000
+
 const isCalm = (s: AgentState) => !s.isCompiling && !s.isUpdating && !s.isResolving && s.tickAgeMs < 1000
 
 /**
  * [명령을 받을 수 있을 때까지 대기]
  * - 컴파일, 임포트, 코드 다시 불러오기가 끝난 상태. 잠깐 한가한 틈을 끝난 것으로 보지 않게 두 번 연속 확인한다
+ * - 게임 중에는 임포트를 하지 않는다. 그때 오래 응답하지 않으면 무한 루프로 보고 실패한다. 계속 기다리면 다시 켜는 명령까지 막힌다
  */
 export async function waitCalm(slot: Slot, timeoutMs = 600_000): Promise<AgentState> {
   let calm = 0
-  return waitState(slot, '코드 반영', timeoutMs, s => (calm = isCalm(s) ? calm + 1 : 0) >= 2)
+  return waitState(slot, '코드 반영', timeoutMs, s => {
+    if (s.willPlay && s.tickAgeMs > PLAY_STUCK_MS) throw new Error(`게임이 ${Math.round(s.tickAgeMs / 1000)}초 동안 응답하지 않음. 다시 켜기: unity-rt restart ${slot.name}`)
+    return (calm = isCalm(s) ? calm + 1 : 0) >= 2
+  })
 }
 
 export function describe(s: AgentState): string {
   const mode = !s.isPlaying ? '정지' : s.isPaused ? '일시정지' : '실행 중'
-  return `${mode}, 장면 ${s.scene || '(없음)'}, 프레임 ${s.frame}, ${s.width}x${s.height}`
+  const stuck = s.tickAgeMs > 5000 ? `. ${Math.round(s.tickAgeMs / 1000)}초 동안 응답하지 않음. 계속되면: unity-rt restart ${s.slot}` : ''
+  return `${mode}, 장면 ${s.scene || '(없음)'}, 프레임 ${s.frame}, ${s.width}x${s.height}${stuck}`
 }
 
 /**
  * [공식 CLI 명령을 쓸 수 있는지]
  * - 컴파일 오류가 있는 채로 켠 에디터에는 CLI 서버가 없다. CLI 의 연결 오류 대신 컴파일 오류를 알린다
+ * - 공식 CLI 를 부르는 명령은 모두 먼저 부른다. 사본의 서버가 없으면 명령이 사용자 에디터로 간다 (pipelineStarted)
  */
 export async function requireCli(slot: Slot): Promise<void> {
   const s = await waitCalm(slot)
   if (s.compileFailed && !await pipelineReady(slot)) throw new Error(`컴파일 오류를 고치고 unity-rt sync 를 실행해야 쓸 수 있음\n${s.compileErrors.join('\n')}`)
+  for (let i = 0; i < 40 && !pipelineStarted(slot); i++) await sleep(250)
+  if (!pipelineStarted(slot)) throw new Error(`Unity 명령 서버가 시작되지 않음. 다시 켜기: unity-rt restart ${slot.name}`)
 }
 
 // ---------------- 조작 ----------------

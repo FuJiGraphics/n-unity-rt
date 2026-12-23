@@ -2,14 +2,14 @@
 // - 켜기: rt 명령이 슬롯을 쓰려는데 꺼져 있으면 켠다 (ensureSlot). 뷰어를 먼저 띄워 켜는 과정도 화면에 보인다
 // - 끄기: 뷰어 서버가 판단한다 (stopReason)
 //   1. 20분 동안 쓰지 않거나, 슬롯을 쓴 AI 세션이 모두 끝남: 에디터를 끈다. 뷰어는 남아 꺼진 이유와 다시 켜기를 보여 준다
-//   2. 마지막으로 쓰고 2시간이 지남: 사본을 지운다 (tidy.ts). 쓰던 세션도 끝났으면 뷰어도 끝난다
+//   2. 마지막으로 쓰고 2시간이 지남: 남겨 둘 사본이 아니면 지운다 (copyLife, tidy.ts). 쓰던 세션도 끝났으면 뷰어도 끝난다
 // - 뷰어가 비정상 종료되면 에디터 안 에이전트가 요청이 끊긴 것을 보고 에디터를 스스로 끈다 (agent/RtAgent.cs)
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { askAgent } from './agent.ts'
 import { isNewer, VERSION } from './files.ts'
 import { begin } from './recent.ts'
-import { editorExitReason, lastUsed, launchEditor, loadSlot, lockSlot, markUsed, pipelineReady, type Slot, slotDir, stopEditor, updateSlot, verifySlotPorts } from './slot.ts'
+import { editorExitReason, isProtected, lastUsed, launchEditor, loadSlot, lockSlot, markUsed, pipelineReady, type Slot, slotDir, slotsToReuse, stopEditor, updateSlot, verifySlotPorts } from './slot.ts'
 import { currentProcess, findSession, isAlive, isSameProcess, type ProcessId, run, sleep } from './sys.ts'
 import { makeCopy, tidyInBackground } from './tidy.ts'
 import { spawnViewer, viewerInfo } from './view.ts'
@@ -17,9 +17,10 @@ import { spawnViewer, viewerInfo } from './view.ts'
 const IDLE_MIN = Number(process.env.UNITY_RT_IDLE_MIN ?? 20)
 if (!(IDLE_MIN > 0)) throw new Error(`UNITY_RT_IDLE_MIN 은 0 보다 큰 분 단위 숫자여야 함: ${process.env.UNITY_RT_IDLE_MIN}`)
 export const IDLE_MS = IDLE_MIN * 60_000
-// 사본이 남아 있으면 훨씬 빨리 켜진다 (실측: 큰 프로젝트에서 25초, 새로 만들면 103초).
-// 잠시 쉬었다 이어 할 때는 남아 있고, 하루 작업이 끝난 뒤에는 남지 않을 만큼만 둔다
+// 두 번째부터의 사본은 잠시 쉬었다 이어 할 때는 남아 있고, 하루 작업이 끝난 뒤에는 남지 않을 만큼만 둔다
 export const COPY_MS = Number(process.env.UNITY_RT_COPY_MIN ?? 120) * 60_000
+// 다음에 열 때 쓸 사본. 새로 만들면 큰 프로젝트에서 몇 분이 걸린다 (실측: 남아 있으면 25초, 새로 만들면 103초부터)
+const NEXT_COPY_MS = 14 * 24 * 3600_000
 // 앱을 다시 시작하면 같은 대화라도 세션 프로세스가 바뀐다. 이 시간 안에 다시 쓰면 이어진다
 export const OWNER_GRACE_MS = Number(process.env.UNITY_RT_GRACE_SEC ?? 180) * 1000
 
@@ -66,15 +67,28 @@ export async function usedByOthers(name: string): Promise<boolean> {
 }
 
 /**
- * [슬롯 소유 세션 등록]
+ * [사용 시각과 소유 세션 기록]
  * - 이 명령을 실행한 AI 세션(claude, codex 프로세스)을 더하고, 끝난 세션 기록은 지운다
  * - 세션 밖(사용자 터미널)에서 실행했으면 등록하지 않는다. 그때는 유휴 시간으로만 꺼진다
  */
-async function registerOwner(name: string): Promise<void> {
+export async function claim(name: string): Promise<void> {
+  markUsed(name)
   const live = new Set((await alive(name, 'owners')).map(o => o.file))
   for (const o of readProcs(name, 'owners')) if (!live.has(o.file)) rmSync(o.file, { force: true })
   const session = await findSession()
-  if (session) writeProc(name, 'owners', session)
+  if (!session) return
+  // 새로 쓰기 시작한 세션에는 화면을 열라는 안내를 다시 한다 (offerViewer)
+  if (!live.has(join(procDir(name, 'owners'), String(session.pid)))) rmSync(join(slotDir(name), 'hinted'), { force: true })
+  writeProc(name, 'owners', session)
+}
+
+/**
+ * [쓰는 세션에서 빼기]
+ * - 사본을 남기고 끌 때 부른다. 빼지 않으면 이 세션이 끝날 때까지 다른 세션이 남은 사본을 쓰지 못하고 새로 만든다
+ */
+export async function release(name: string): Promise<void> {
+  const session = await findSession()
+  if (session) rmSync(join(procDir(name, 'owners'), String(session.pid)), { force: true })
 }
 
 /**
@@ -112,13 +126,16 @@ export async function ensureSlot(name: string, log: (s: string) => void, who: 'a
   loadSlot(name)
   const unlock = await lockSlot(name, log)
   try {
-    markUsed(name)
-    await registerOwner(name)
+    await claim(name)
     let slot = await ensureViewer(name)
     let up = await isAlive(slot.editorPid, slot.project)
     if (up && slot.editorRt !== VERSION && !(slot.editorRt && isNewer(slot.editorRt, VERSION))) {
       // 에이전트는 에디터를 켤 때만 바꿀 수 있다
-      if (await usedByOthers(name)) throw new Error(`${name} 은 이전 버전 rt 로 켠 다른 세션이 쓰는 중. 그 세션이 끝난 뒤 다시 실행하거나 --name 으로 다른 슬롯을 지정`)
+      if (await usedByOthers(name)) {
+        // 쓰지 못했으므로 뺀다. 남겨 두면 그 세션이 자기 사본을 끄지 못한다
+        await release(name)
+        throw new Error(`${name} 은 이전 버전 rt 로 켠 다른 세션이 쓰는 중. 그 세션이 끝난 뒤 다시 실행하거나 --name 으로 다른 슬롯을 지정`)
+      }
       log('[rt] 업데이트된 버전으로 Unity 를 다시 켬')
       await stopEditor(name, '새 버전으로 다시 켜는 중이에요.')
       slot = loadSlot(name)
@@ -258,6 +275,33 @@ export async function stopReason(name: string, editorOn: boolean, watching: bool
   // 앱을 다시 시작해 세션 프로세스가 바뀐 것일 수 있다
   if (ownersGoneAt && Date.now() - ownersGoneAt <= OWNER_GRACE_MS) return undefined
   return idle > COPY_MS ? { what: 'copy', why: '오래 쓰지 않아 정리했어요.' } : undefined
+}
+
+/**
+ * [쓰지 않는 사본을 두는 시간]
+ * - 삭제 방지를 켰으면 지우지 않는다. 다음 open 이 쓸 사본은 프로젝트마다 하나만 14일 동안 둔다
+ * - 나머지는 2시간. 세션마다 따로 연 사본이 쌓이지 않게 한다. 원본 폴더가 없어졌거나 켜지 못한 사본도 여기에 든다
+ * - 추가 git worktree 의 사본도 2시간이다. 작업마다 새로 만드는 폴더라, 하나씩 14일을 두면 그 수만큼 쌓인다
+ */
+export function copyLife(slot: Slot): number {
+  if (isProtected(slot.name)) return Infinity
+  if (slot.failed || !existsSync(slot.source) || isLinkedWorktree(slot.source)) return COPY_MS
+  return slotsToReuse(realpathSync.native(slot.source)).find(n => loadSlot(n).created) === slot.name ? NEXT_COPY_MS : COPY_MS
+}
+
+/**
+ * [git worktree add 로 만든 폴더인지]
+ * - 그런 폴더의 .git 은 폴더가 아니라 원래 저장소의 worktrees 폴더를 가리키는 파일이다. submodule 도 파일이지만 modules 를 가리킨다
+ * - Unity 프로젝트가 저장소의 하위 폴더일 수 있어 위로 올라가며 찾는다
+ */
+function isLinkedWorktree(dir: string): boolean {
+  const git = join(dir, '.git')
+  if (existsSync(git)) return statSync(git).isFile() && /^gitdir: .*\/worktrees\/[^/]+\s*$/.test(readFileSync(git, 'utf8'))
+  return dirname(dir) !== dir && isLinkedWorktree(dirname(dir))
+}
+
+export function copyExpired(slot: Slot): boolean {
+  return Date.now() - lastUsed(slot.name) > copyLife(slot)
 }
 
 /**
