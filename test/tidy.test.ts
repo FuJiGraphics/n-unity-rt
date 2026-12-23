@@ -8,7 +8,9 @@ import { after, test } from 'node:test'
 
 const home = mkdtempSync(join(tmpdir(), 'unity-rt-tidy-'))
 process.env.UNITY_RT_HOME = join(home, '도구')
-const { stopReason } = await import('../src/life.ts')
+const { oldEditor, stopReason } = await import('../src/life.ts')
+const { writeMemo } = await import('../src/memo.ts')
+const { currentProcess } = await import('../src/sys.ts')
 const { assertSource, copyEdits, EDITS, editsHint, loadSlot, isStale, registerSlot, setProtected, setStale, slotDir, slotExists, slotsToReuse, syncSlot, tryLockSlot } = await import('../src/slot.ts')
 const { discardCopy, editedRecently, makeCopy, removeSlot, tidy } = await import('../src/tidy.ts')
 after(() => rmSync(home, { recursive: true, force: true }))
@@ -507,6 +509,17 @@ test('열다가 끊긴 사본은 원본을 반영하기 전까지 쓰지 못한�
   assert.equal(isStale('끊김'), false)
 })
 
+test('다른 세션이 이전 버전으로 켠 사본은 쓰는 세션으로 등록하지 않고 실패한다', async () => {
+  const { project } = await fake('이전 버전')
+  const editor = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', project], { stdio: 'ignore' }), me = await currentProcess()
+  const as = (editorRt?: string) => ({ ...loadSlot('이전 버전'), editorPid: editor.pid, editorRt })
+  assert.deepEqual([await oldEditor(as('0.3.0')), await oldEditor(as()), await oldEditor(as('99.0.0'))], [true, true, false])
+  write(join(slotDir('이전 버전'), 'owners', String(me.pid)), String(me.started))
+  await assert.rejects(oldEditor(as('0.3.0')), /다른 세션이 쓰는 중/)
+  assert.equal(await oldEditor(as('99.0.0')), false)
+  editor.kill()
+})
+
 test('빈 이름으로 지우면 실패하고 아무것도 지우지 않는다', async () => {
   await fake('남길 것')
   assert.deepEqual([rt('clean', '').ok, slotExists('남길 것')], [false, true])
@@ -523,6 +536,11 @@ test('지운 사본의 메모를 보고 지운다', async () => {
   await removeSlot('메모')
   assert.match(rt('memo', '메모').text, /시험용 계정 1/)
   assert.match(rt('memo', '메모', '다른 글').text, /지운 사본이라/)
-  assert.match(rt('memo', '메모', '').text, /메모 없음/)
+  // 이름이 같은 다른 프로젝트의 메모까지 지우지 않는다
+  const other = { name: '메모', product: '다른 회사/게임', source: '/다른 프로젝트' }
+  writeMemo(other, '계정 2')
+  assert.match(rt('memo', '메모', '').text, /여러 개라 지우지 않음/)
+  writeMemo(other, '')
+  assert.match(rt('memo', '메모', '').text, /메모 지움: 시험용 계정 1/)
   assert.match(rt('memo').text, /메모 없음/)
 })

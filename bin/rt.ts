@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process'
 import { dirname, extname, join, resolve } from 'node:path'
 import { type AgentState, askAgent } from '../src/agent.ts'
 import { CompileError, describe, evalCode, mute, pause, play, requireCli, resize, shot, step, stop, syncRunning, waitCalm, waitCondition } from '../src/game.ts'
-import { claim, COPY_MS, copyLife, ensureSlot, IDLE_MS, isOpening, liveOwners, markBusy, offerViewer, release, usedByOthers, viewerUrl } from '../src/life.ts'
+import { claim, COPY_MS, copyLife, ensureSlot, IDLE_MS, isOpening, liveOwners, markBusy, offerViewer, oldEditor, release, usedByOthers, viewerUrl } from '../src/life.ts'
 import { allMemos, eraseMemos, type Memo, readMemo, writeMemo } from '../src/memo.ts'
 import { begin, type Kind } from '../src/recent.ts'
 import { assertSource, baseName, checkName, copyEdits, EDITS, editsHint, isProtected, isStale, lastUsed, loadSlot, lockChoice, lockSlot, markUsed, notFolderAbove, projectRoot, registerSlot, sameSource, setProtected, setStale, type Slot, slotDir, slotExists, slotNames, slotsToReuse, stopEditor, type SyncResult, syncSlot, updateSlot } from '../src/slot.ts'
@@ -213,6 +213,7 @@ async function open(p: Parsed): Promise<void> {
     // 이미 있는 슬롯은 다른 rt 가 몇 분 동안 잠그고 켜는 중일 수 있다. 등록하려고 기다리지 않는다
     fresh = !slotExists(name) && await registerSlot(source, name)
     if (!fresh) assertSource(name, source)
+    await oldEditor(loadSlot(name))
     // 열다가 끊겨 아직 원본을 반영하지 않은 사본은 아무도 쓴 적이 없는 것이다. 처음 여는 것과 같이 한다
     const stale = isStale(name)
     known = !stale && (await liveOwners(name)).some(o => o.pid === me?.pid)
@@ -270,7 +271,8 @@ async function open(p: Parsed): Promise<void> {
  */
 async function sync(name: string, keep: boolean, replay: boolean, note?: string): Promise<void> {
   if (keep) await assertOpened(name)
-  if (!keep && await usedByOthers(name) && (await copyEdits(loadSlot(name))).length > 0)
+  // 열다가 끊긴 사본은 아직 아무도 쓴 적이 없다. 남아 있는 것은 이전 세션이 고친 것이라 보관하고 되돌린다
+  if (!keep && !isStale(name) && await usedByOthers(name) && (await copyEdits(loadSlot(name))).length > 0)
     throw new Error(`다른 세션도 쓰는 중인 사본에 고친 파일이 있어 원본으로 되돌리지 않음. 고친 파일을 두고 반영: unity-rt sync ${name} --keep`)
   let synced: SyncResult | undefined
   // 꺼졌는지는 잠금 안에서 본다. 기다리는 동안 다른 rt 가 켰으면 켜진 에디터에 반영해야 한다
@@ -362,11 +364,15 @@ function printMemos(all: (Memo & { name: string })[]): void {
 /**
  * [지운 사본의 메모]
  * - 보기와 지우기만 된다. 슬롯이 없어 새로 쓸 곳이 없다
+ * - 이름이 같은 다른 프로젝트의 메모도 있으면 지우지 않는다. 어느 것인지 알 수 없다
  */
 function oldMemo(name: string, text: string | undefined): void {
   if (text) throw new Error(`지운 사본이라 메모를 쓸 수 없음: ${name}. 메모를 지우려면: unity-rt memo ${name} ''`)
-  if (text === '') eraseMemos(name)
-  printMemos(allMemos().filter(m => m.name === name))
+  const all = allMemos().filter(m => m.name === name)
+  if (text === undefined) return printMemos(all)
+  if (all.length > 1) throw new Error(`이름이 같은 메모가 여러 개라 지우지 않음. 지울 프로젝트를 ${name} 이름으로 연 뒤 다시 실행: ${all.map(m => m.source).join(', ')}`)
+  eraseMemos(name)
+  out(`메모 지움: ${all[0].text}`)
 }
 
 type LogEntry = { timestampUtc: string, level: string, message: string, stackTrace?: string }

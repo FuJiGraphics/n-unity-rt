@@ -116,6 +116,18 @@ export async function isOpening(slot: Slot): Promise<boolean> {
 }
 
 /**
+ * [이전 버전 rt 로 켠 에디터인지]
+ * - 에이전트는 에디터를 켤 때만 바꿀 수 있어 다시 켜야 한다. 다른 세션이 쓰는 중이면 실패한다
+ * - claim 보다 먼저 부른다. 쓰지 못하는데 쓰는 세션으로 등록되면 그 세션이 자기 사본을 끄지 못한다
+ */
+export async function oldEditor(slot: Slot): Promise<boolean> {
+  if (slot.editorRt && !isNewer(VERSION, slot.editorRt)) return false
+  if (!await isAlive(slot.editorPid, slot.project)) return false
+  if (await usedByOthers(slot.name)) throw new Error(`${slot.name} 은 이전 버전 rt 로 켠 다른 세션이 쓰는 중. 그 세션이 끝난 뒤 다시 실행하거나 --name 으로 다른 슬롯을 지정`)
+  return true
+}
+
+/**
  * [슬롯을 쓸 수 있게 준비]
  * - 잠금 안에서 사용 시각과 소유 세션을 기록하고, 꺼진 것(뷰어, 에디터)만 켠다
  * - 뷰어의 자동 종료도 같은 잠금 안에서 다시 판단하므로, 끄는 도중에 쓰거나 쓰는 도중에 꺼지는 일이 없다
@@ -126,16 +138,11 @@ export async function ensureSlot(name: string, log: (s: string) => void, who: 'a
   loadSlot(name)
   const unlock = await lockSlot(name, log)
   try {
+    const old = await oldEditor(loadSlot(name))
     await claim(name)
     let slot = await ensureViewer(name)
     let up = await isAlive(slot.editorPid, slot.project)
-    if (up && slot.editorRt !== VERSION && !(slot.editorRt && isNewer(slot.editorRt, VERSION))) {
-      // 에이전트는 에디터를 켤 때만 바꿀 수 있다
-      if (await usedByOthers(name)) {
-        // 쓰지 못했으므로 뺀다. 남겨 두면 그 세션이 자기 사본을 끄지 못한다
-        await release(name)
-        throw new Error(`${name} 은 이전 버전 rt 로 켠 다른 세션이 쓰는 중. 그 세션이 끝난 뒤 다시 실행하거나 --name 으로 다른 슬롯을 지정`)
-      }
+    if (up && old) {
       log('[rt] 업데이트된 버전으로 Unity 를 다시 켬')
       await stopEditor(name, '새 버전으로 다시 켜는 중이에요.')
       slot = loadSlot(name)
