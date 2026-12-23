@@ -1,21 +1,25 @@
 // 슬롯 수명 관리. 사용자가 켜고 끄지 않는다
 // - 켜기: rt 명령이 슬롯을 쓰려는데 꺼져 있으면 켠다 (ensureSlot). 뷰어를 먼저 띄워 켜는 과정도 화면에 보인다
 // - 끄기: 뷰어 서버가 판단한다 (stopReason)
-//   1. 슬롯을 쓴 AI 세션이 모두 끝남: 유예 시간 뒤 에디터와 뷰어를 모두 끈다
-//   2. 정해진 시간(기본 20분) 동안 쓰지 않음: 에디터만 끈다. 뷰어는 남아 꺼진 이유와 다시 켜기를 보여 준다
+//   1. 20분 동안 쓰지 않거나, 슬롯을 쓴 AI 세션이 모두 끝남: 에디터를 끈다. 뷰어는 남아 꺼진 이유와 다시 켜기를 보여 준다
+//   2. 마지막으로 쓰고 2시간이 지남: 사본을 지운다 (tidy.ts). 쓰던 세션도 끝났으면 뷰어도 끝난다
 // - 뷰어가 비정상 종료되면 에디터 안 에이전트가 요청이 끊긴 것을 보고 에디터를 스스로 끈다 (agent/RtAgent.cs)
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { askAgent } from './agent.ts'
 import { isNewer, VERSION } from './files.ts'
 import { begin } from './recent.ts'
-import { createCopy, editorExitReason, launchEditor, loadSlot, lockSlot, pipelineReady, type Slot, slotDir, stopEditor, updateSlot, verifySlotPorts } from './slot.ts'
+import { editorExitReason, lastUsed, launchEditor, loadSlot, lockSlot, markUsed, pipelineReady, type Slot, slotDir, stopEditor, updateSlot, verifySlotPorts } from './slot.ts'
 import { currentProcess, findSession, isAlive, isSameProcess, type ProcessId, run, sleep } from './sys.ts'
+import { makeCopy, tidyInBackground } from './tidy.ts'
 import { spawnViewer, viewerInfo } from './view.ts'
 
 const IDLE_MIN = Number(process.env.UNITY_RT_IDLE_MIN ?? 20)
 if (!(IDLE_MIN > 0)) throw new Error(`UNITY_RT_IDLE_MIN 은 0 보다 큰 분 단위 숫자여야 함: ${process.env.UNITY_RT_IDLE_MIN}`)
 export const IDLE_MS = IDLE_MIN * 60_000
+// 사본이 남아 있으면 훨씬 빨리 켜진다 (실측: 큰 프로젝트에서 25초, 새로 만들면 103초).
+// 잠시 쉬었다 이어 할 때는 남아 있고, 하루 작업이 끝난 뒤에는 남지 않을 만큼만 둔다
+export const COPY_MS = Number(process.env.UNITY_RT_COPY_MIN ?? 120) * 60_000
 // 앱을 다시 시작하면 같은 대화라도 세션 프로세스가 바뀐다. 이 시간 안에 다시 쓰면 이어진다
 export const OWNER_GRACE_MS = Number(process.env.UNITY_RT_GRACE_SEC ?? 180) * 1000
 
@@ -83,15 +87,8 @@ export async function markBusy(name: string): Promise<() => void> {
   return () => rmSync(file, { force: true })
 }
 
-// ---------------- 마지막 사용 시각 ----------------
-
-export function markUsed(name: string): void {
-  writeFileSync(join(slotDir(name), 'used'), '')
-}
-
-export function lastUsed(name: string): number {
-  const file = join(slotDir(name), 'used')
-  return existsSync(file) ? statSync(file).mtimeMs : 0
+export async function isBusy(name: string): Promise<boolean> {
+  return (await alive(name, 'busy')).length > 0
 }
 
 // ---------------- 켜기 ----------------
@@ -109,6 +106,7 @@ export async function isOpening(slot: Slot): Promise<boolean> {
  * - 잠금 안에서 사용 시각과 소유 세션을 기록하고, 꺼진 것(뷰어, 에디터)만 켠다
  * - 뷰어의 자동 종료도 같은 잠금 안에서 다시 판단하므로, 끄는 도중에 쓰거나 쓰는 도중에 꺼지는 일이 없다
  * - 앞선 rt 가 켜다가 끊겼으면(AI 앱의 명령 시간 제한 등) 켜지던 에디터를 이어서 기다린다
+ * - 반환값: 슬롯. AI 가 처음 부르면 다시 넣지 못한 고친 파일(leftOut)이 들어 있다. 한 번 알린 뒤의 다음 명령에서 지운다
  */
 export async function ensureSlot(name: string, log: (s: string) => void, who: 'ai' | 'user' = 'ai'): Promise<Slot> {
   loadSlot(name)
@@ -127,7 +125,10 @@ export async function ensureSlot(name: string, log: (s: string) => void, who: 'a
       up = false
     }
     if (!up || slot.starting) await openEditor(name, up, log, who)
-    return loadSlot(name)
+    slot = loadSlot(name)
+    if (who === 'user' || !slot.leftOut) return slot
+    if (slot.leftOut.told) return updateSlot(name, { leftOut: undefined })
+    return updateSlot(name, { leftOut: { ...slot.leftOut, told: true } })
   } finally { unlock() }
 }
 
@@ -135,20 +136,23 @@ async function openEditor(name: string, already: boolean, log: (s: string) => vo
   const at = (already && loadSlot(name).starting?.at) || Date.now()
   const step = (text: string) => updateSlot(name, { starting: { at, pid: process.pid, step: text }, failed: undefined })
   let slot = step(already ? 'Unity 준비 중' : 'Unity 여는 중')
+  const copied = !slot.created
   const end = begin(name, who, 'open', 'Unity 열기')
   rmSync(join(slotDir(name), 'opened'), { force: true })
+  tidyInBackground()
   try {
     log(`[rt] ${name} 여는 중${slot.lastStartMs ? ` (지난번 ${Math.round(slot.lastStartMs / 1000)}초)` : ''}. 화면: ${viewerUrl(slot)}`)
     if (!slot.created) {
-      slot = step('프로젝트 복사 중')
-      const links = await createCopy(slot)
+      step('프로젝트 복사 중')
+      const { restored, links } = await makeCopy(name)
+      if (restored.length > 0) log(`[rt] 사본을 새로 만들면서 전에 고친 파일 ${restored.length}개를 다시 넣음: ${restored.slice(0, 10).join(', ')}`)
       if (links.length > 0) log(`[rt] 주의: 심볼릭 링크라 원본과 같은 파일이므로 사본에서도 고치면 안 됨: ${links.slice(0, 10).join(', ')}`)
       slot = step('Unity 여는 중')
     }
     if (!already) slot = await launchEditor(slot, VERSION)
     await waitReady(slot)
     await verifySlotPorts(slot)
-    updateSlot(name, { starting: undefined, lastStartMs: Date.now() - at })
+    updateSlot(name, { starting: undefined, ...(already || copied ? {} : { lastStartMs: Date.now() - at }) })
     markUsed(name)
     log(`[rt] 준비됨 (${Math.round((Date.now() - at) / 1000)}초)`)
     end()
@@ -237,20 +241,23 @@ export async function offerViewer(slot: Slot, log: (s: string) => void): Promise
 
 // ---------------- 끄기 판단 ----------------
 
-export type StopReason = { why: string, scope: 'editor' | 'all' }
+export type StopReason = { what: 'editor' | 'copy', why: string }
 
 /**
- * [슬롯을 꺼야 하는 이유]
+ * [지금 끄거나 지워야 하는 것]
  * - 사용 중 신호(실행 중인 rt 명령, 화면을 보고 있음)가 있으면 사용 시각을 갱신한다
+ * - editorOn: 에디터가 켜져 있으면 에디터를, 꺼져 있으면 사본을 판단한다
  * - watching: 사용자가 보이는 상태로 화면을 열어 둠. 가려진 탭은 치지 않는다 (잊고 둔 탭 때문에 계속 켜져 있지 않게)
  * - ownersGoneAt: 소유 세션이 모두 끝난 것을 뷰어가 처음 본 시각
  */
-export async function stopReason(slot: Slot, watching: boolean, ownersGoneAt: number | undefined): Promise<StopReason | undefined> {
-  if (ownersGoneAt && Date.now() - ownersGoneAt > OWNER_GRACE_MS) return { why: '작업하던 AI 세션이 끝나 껐어요.', scope: 'all' }
-  if (watching || (await alive(slot.name, 'busy')).length > 0) { markUsed(slot.name); return undefined }
-  if (Date.now() - lastUsed(slot.name) < IDLE_MS) return undefined
-  // 소유 세션이 없는 슬롯(터미널에서 켬)은 다시 켜기를 기다릴 주체가 없다
-  return { why: `${IDLE_MIN}분 동안 쓰지 않아 껐어요.`, scope: readProcs(slot.name, 'owners').length > 0 ? 'editor' : 'all' }
+export async function stopReason(name: string, editorOn: boolean, watching: boolean, ownersGoneAt: number | undefined): Promise<StopReason | undefined> {
+  if (editorOn && ownersGoneAt && Date.now() - ownersGoneAt > OWNER_GRACE_MS) return { what: 'editor', why: '작업하던 AI 세션이 끝나 껐어요.' }
+  if ((editorOn && watching) || await isBusy(name)) { markUsed(name); return undefined }
+  const idle = Date.now() - lastUsed(name)
+  if (editorOn) return idle > IDLE_MS ? { what: 'editor', why: `${IDLE_MIN}분 동안 쓰지 않아 껐어요.` } : undefined
+  // 앱을 다시 시작해 세션 프로세스가 바뀐 것일 수 있다
+  if (ownersGoneAt && Date.now() - ownersGoneAt <= OWNER_GRACE_MS) return undefined
+  return idle > COPY_MS ? { what: 'copy', why: '오래 쓰지 않아 정리했어요.' } : undefined
 }
 
 /**

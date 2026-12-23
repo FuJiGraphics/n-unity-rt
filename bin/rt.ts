@@ -1,47 +1,68 @@
 #!/usr/bin/env node
 // unity-rt CLI
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
-import { basename, dirname, extname, join, resolve } from 'node:path'
+import { dirname, extname, join, resolve } from 'node:path'
 import { askAgent } from '../src/agent.ts'
 import { CompileError, describe, evalCode, pause, play, requireCli, resize, shot, step, stop, syncRunning, waitCalm, waitCondition } from '../src/game.ts'
-import { ensureSlot, IDLE_MS, isOpening, lastUsed, liveOwners, markBusy, markUsed, offerViewer, usedByOthers, viewerUrl } from '../src/life.ts'
+import { ensureSlot, IDLE_MS, isOpening, liveOwners, markBusy, offerViewer, usedByOthers, viewerUrl } from '../src/life.ts'
 import { begin, type Kind } from '../src/recent.ts'
-import { checkName, copyEdits, loadSlot, lockSlot, projectRoot, registerSlot, sameSource, type Slot, slotDir, slotExists, slotNames, stopEditor, type SyncResult, syncSlot } from '../src/slot.ts'
+import { baseName, checkName, copyEdits, EDITS, editsHint, lastUsed, loadSlot, lockSlot, markUsed, notFolderAbove, projectRoot, registerSlot, sameSource, type Slot, slotDir, slotExists, slotNames, stopEditor, type SyncResult, syncSlot, updateSlot } from '../src/slot.ts'
 import { findSession, freePort, isAlive, UTF8_ENV } from '../src/sys.ts'
+import { archiveSaved, emptyTrash, removeSlot, tidy } from '../src/tidy.ts'
 import { command } from '../src/unity.ts'
 import { serveViewer, stopViewer, viewerInfo } from '../src/view.ts'
 
 const USAGE = `사용법: unity-rt <명령> [슬롯] [인자]
-  up [프로젝트 폴더] [--name 이름]     열기. 사본이 없으면 만들고, 있으면 원본의 최신 코드를 반영
+
+열고 닫기
+  open [프로젝트 폴더] [--name 이름]   열기. 사본을 만들고 Unity 를 켠다. 이미 열려 있으면 원본의 최신 코드를 반영
+  close                                끄고 사본 지우기. 고친 파일은 보관한다. 안 쓰면 자동으로 되므로 보통은 필요 없음
+  clean                                안 쓰는 사본을 지금 모두 지우기
+  restart                              Unity 를 껐다 켜기. 무한 루프 등으로 멈췄을 때 쓴다. 원본의 최신 코드를 반영하고 사본에서 고친 파일은 둔다
+  status, list                         상태, 모든 슬롯
+
+게임 조작
   play [--scene 경로] [--until '식']   게임 시작. 실행될 때까지 대기 (--until: C# 식이 참이 될 때까지 더 대기)
   stop, pause, resume, step [횟수]     정지, 일시정지, 계속, 다음 프레임
-  sync [--play] [--keep]               원본 코드 반영, 컴파일 결과까지 대기 (--play: 정지 후 반영하고 다시 시작, --keep: 사본에서 고친 파일 유지)
+  size 1080x1920 | auto                게임 해상도
+
+확인
+  screenshot [파일.png]                UI 를 포함한 게임 화면 저장
+  logs [--level log|warn|error] [--grep 정규식] [--since-play] [--full]
   eval '코드' | --file 경로            에디터에서 C# 실행 (return 값 출력)
   wait '식' [--pause] [--timeout 초]   C# 식이 참이 될 때까지 대기 (--pause: 그 프레임에서 멈춤)
-  shot [파일.png]                      UI 를 포함한 게임 화면 저장
-  logs [--level log|warn|error] [--grep 정규식] [--since-play] [--full]
-  size 1080x1920 | auto                게임 해상도
+
+코드
+  sync [--play] [--keep]               원본 코드 반영, 컴파일 결과까지 대기 (--play: 정지 후 반영하고 다시 시작, --keep: 사본에서 고친 파일 유지)
   unity <인자...>                      공식 Unity CLI 의 unity command 실행
-  status, list                         상태, 모든 슬롯
-  down [--rm]                          끄기 (--rm: 사본 삭제). 보통은 자동으로 꺼짐
-공통: --note '무엇을 확인하는지' 를 붙이면 화면의 최근 작업에 표시됨. 슬롯은 이 세션이 쓰는 것이 하나면 생략 가능`
+
+게임 조작, 확인, 코드 명령에 --note '무엇을 확인하는지' 를 붙이면 화면의 최근 작업에 표시됨
+슬롯은 이 세션이 쓰는 것이 하나면 생략 가능`
 
 // 값을 받는 옵션과 받지 않는 옵션
 const OPTIONS: Record<string, { values?: string[], flags?: string[], args: [min: number, max: number] }> = {
-  up: { values: ['name'], args: [0, 1] },
+  open: { values: ['name'], args: [0, 1] }, close: { args: [0, 0] }, clean: { args: [0, 0] }, restart: { args: [0, 0] },
+  status: { flags: ['json'], args: [0, 0] }, list: { args: [0, 0] },
   play: { values: ['scene', 'until', 'timeout'], args: [0, 0] },
   stop: { args: [0, 0] }, pause: { args: [0, 0] }, resume: { args: [0, 0] }, step: { args: [0, 1] },
-  sync: { flags: ['play', 'keep'], args: [0, 0] },
+  size: { args: [1, 1] },
+  screenshot: { args: [0, 1] },
+  logs: { values: ['level', 'grep', 'tail'], flags: ['since-play', 'full'], args: [0, 0] },
   eval: { values: ['file', 'timeout'], args: [0, 1] },
   wait: { values: ['timeout'], flags: ['pause'], args: [1, 1] },
-  shot: { args: [0, 1] },
-  logs: { values: ['level', 'grep', 'tail'], flags: ['since-play', 'full'], args: [0, 0] },
-  size: { args: [1, 1] },
-  status: { flags: ['json'], args: [0, 0] }, list: { args: [0, 0] },
-  down: { flags: ['rm'], args: [0, 0] },
-  // 내부용: 뷰어 서버, 화면의 다시 켜기 버튼
-  view: { values: ['port'], args: [0, 0] }, open: { args: [0, 0] },
+  sync: { flags: ['play', 'keep'], args: [0, 0] },
+  // 내부용: 뷰어 서버, 화면의 다시 켜기 버튼, 뒤에서 정리
+  view: { values: ['port'], args: [0, 0] }, wake: { args: [0, 0] }, tidy: { args: [0, 0] },
+}
+
+// 다른 도구에서 같은 뜻으로 쓰는 말과 0.2.0 까지의 이름. 없는 명령이면 맞는 이름을 알려 준다
+const SIMILAR: Record<string, string> = {
+  up: 'open', start: 'open', launch: 'open', down: 'close', exit: 'close', quit: 'close', kill: 'close',
+  delete: 'close', remove: 'close', rm: 'close', prune: 'clean', clear: 'clean', cleanup: 'clean',
+  reboot: 'restart', relaunch: 'restart', run: 'play', continue: 'resume', unpause: 'resume', next: 'step', frame: 'step',
+  shot: 'screenshot', capture: 'screenshot', log: 'logs', console: 'logs', exec: 'eval', execute: 'eval',
+  reload: 'sync', refresh: 'sync', update: 'sync', compile: 'sync', resize: 'size', resolution: 'size', ls: 'list', info: 'status',
 }
 
 const out = (s: string) => console.log(s)
@@ -92,16 +113,20 @@ async function pickSlot(p: Parsed, [min, max]: [number, number]): Promise<string
   const root = projectRoot(process.cwd())
   const here = mine.length > 0 || !root ? [] : (await Promise.all(names.map(async n => sameSource(loadSlot(n), root) && !await usedByOthers(n) ? n : ''))).filter(Boolean)
   if (here.length === 1) return here[0]
-  const some = mine.length > 0 ? mine : here.length > 0 ? here : names
-  throw new Error(some.length > 0 ? `어느 슬롯인지 정할 수 없음. 이름을 붙여 다시 실행: ${some.join(', ')}` : '열린 것이 없음. 먼저 실행: unity-rt up <프로젝트 폴더>')
+  const some = mine.length > 0 ? mine : here
+  if (some.length > 0) throw new Error(`어느 슬롯인지 정할 수 없음. 이름을 붙여 다시 실행: ${some.join(', ')}`)
+  // 다른 프로젝트의 슬롯을 골라 쓰라고 권하지 않는다
+  throw new Error(['이 세션이 연 것이 없음. 열기: unity-rt open <프로젝트 폴더>',
+    ...existsSync(EDITS) ? [`지운 사본에서 고친 파일: ${EDITS}`] : [],
+    ...names.length > 0 ? [`다른 슬롯: ${names.map(n => `${n} (${loadSlot(n).source})`).join(', ')}`] : []].join('\n'))
 }
 
 /**
- * [up 이 쓸 슬롯]
+ * [open 이 쓸 슬롯]
  * - 이 세션이 쓰던 슬롯, 기본 이름, 비어 있는 다른 슬롯 순. 모두 다른 세션이 쓰는 중이면 번호를 붙여 새로 만든다
  */
 async function chooseSlot(source: string): Promise<string> {
-  const me = await findSession(), base = checkName(basename(source).replace(/^\.+/, '') || 'project')
+  const me = await findSession(), base = baseName(source)
   const same = slotNames().filter(n => sameSource(loadSlot(n), source)).sort((a, b) => lastUsed(b) - lastUsed(a))
   for (const n of same) if (me && (await liveOwners(n)).some(o => o.pid === me.pid)) return n
   if (!slotExists(base)) return base
@@ -119,6 +144,29 @@ function reportSync(r: SyncResult): void {
 const syncText = (r: SyncResult) => `바뀐 코드 반영${r.changed.length > 0 ? ` (파일 ${r.changed.length}개)` : ''}`
 
 /**
+ * [다시 넣지 못한 파일 안내]
+ * - 심볼릭 링크 폴더 안이면 따로 알린다. 그 경로에 그대로 다시 넣으면 원본이 바뀐다
+ */
+function leftOutText(slot: Slot, { paths, backups }: NonNullable<Slot['leftOut']>): string {
+  const links = [...new Set(paths.map(p => notFolderAbove(slot.project, p)))].filter(d => d !== undefined && lstatSync(join(slot.project, d)).isSymbolicLink())
+  return [`사본을 새로 만들면서 전에 고친 파일 ${paths.length}개를 넣지 않음 (그사이 원본이 바뀌었거나 심볼릭 링크 폴더 안): ${paths.slice(0, 10).join(', ')}`,
+    `고친 내용 보관: ${backups.join(', ')}`,
+    ...links.length > 0 ? [`주의: ${links.join(', ')} 는 원본과 같은 폴더라 여기에 쓰면 원본이 바뀜. 사본에서 링크를 지우고 실제 폴더로 복사한 뒤 넣기`] : []].join('\n')
+}
+
+const PUT_BACK = '필요하면 다시 넣고 unity-rt sync --keep. 필요 없으면 같은 명령을 다시 실행'
+
+/**
+ * [게임이나 Unity 를 쓰는 명령의 슬롯 준비]
+ * - 사본을 새로 만들면서 빠진 파일이 있으면 한 번 실패한다. 로그인을 건너뛰는 코드가 빠진 채로 시작하면 실제 서버에 붙는다
+ */
+async function ready(name: string): Promise<Slot> {
+  const slot = await ensureSlot(name, info)
+  if (slot.leftOut) throw new Error(`${leftOutText(slot, slot.leftOut)}\n${PUT_BACK}`)
+  return slot
+}
+
+/**
  * [작업 실행]
  * - 도는 동안 슬롯을 사용 중으로 두고, 화면의 최근 작업에 시작과 끝을 남긴다
  */
@@ -132,7 +180,7 @@ async function working<T>(name: string, kind: Kind, text: string, work: () => Pr
   } catch (e) { end(true); throw e } finally { markUsed(name); release() }
 }
 
-async function up(p: Parsed): Promise<void> {
+async function open(p: Parsed): Promise<void> {
   // 폴더 대신 슬롯 이름을 써도 된다
   const named = p.args[0] && !existsSync(p.args[0]) && slotNames().includes(p.args[0].normalize('NFC')) ? loadSlot(p.args[0]) : undefined
   if (named) p.opt.name ??= named.name
@@ -147,14 +195,33 @@ async function up(p: Parsed): Promise<void> {
   const before = loadSlot(name)
   const now = await isAlive(before.editorPid, before.project) ? await askAgent(before) : undefined
   // 원본을 반영하면 안 되는 이유. 다른 세션의 작업, 실행 중인 게임, 이 세션이 사본에 넣은 코드를 지킨다
+  const edited = known && (await copyEdits(before)).length > 0 ? ' --keep' : ''
   const skip = fresh || !before.created ? undefined
-    : others ? '다른 세션도 쓰는 중이라'
-      : now?.kind === 'ok' && now.state.isPlaying ? '게임이 실행 중이라'
-        : known && (await copyEdits(before)).length > 0 ? '사본에서 바뀐 파일이 있어' : undefined
-  if (fresh || !before.created || skip) await ensureSlot(name, info)
-  else await sync(name, false, false)
+    : others ? `다른 세션도 쓰는 중이라 원본 변경은 반영하지 않음. 따로 쓰려면: unity-rt open --name <다른 이름>`
+      : now?.kind === 'ok' && now.state.isPlaying ? `게임이 실행 중이라 원본 변경은 반영하지 않음. 반영하고 다시 시작: unity-rt sync ${name} --play${edited}`
+        : edited ? `사본에서 고친 파일이 있어 원본 변경은 반영하지 않음. 고친 파일을 두고 반영: unity-rt sync ${name} --keep` : undefined
+  let empty = !before.created
+  try {
+    // 이전 세션이 고친 파일은 넣지 않는다. 사본이 남아 있을 때 원본으로 되돌리는 것과 같다
+    if (!fresh && empty && !known && !others) {
+      const unlock = await lockSlot(name, info)
+      try { await archiveSaved(name) } finally { unlock() }
+    }
+    if (empty || skip) await ensureSlot(name, info)
+    else await sync(name, false, false)
+  } catch (e) {
+    // 기다리는 사이 자동 정리가 지운 슬롯이면 새로 만든다
+    if (slotExists(name)) throw e
+    await registerSlot(source, name)
+    await ensureSlot(name, info)
+    empty = true
+  }
   const slot = loadSlot(name)
-  if (skip) out(`[rt] ${skip} 원본 변경은 반영하지 않음. 반영: unity-rt sync ${name}${others ? '. 따로 쓰려면: unity-rt up --name <다른 이름>' : ''}`)
+  if (skip) out(`[rt] ${skip}`)
+  const hint = empty && !known && !others ? editsHint(name, source).trim() : ''
+  if (hint) out(`[rt] ${hint}`)
+  // 'open && play' 로 묶어 실행해도 빠진 채로 시작하지 않게 실패로 끝낸다
+  if (slot.leftOut) { out(`[rt] ${leftOutText(slot, slot.leftOut)}\n${PUT_BACK}`); process.exitCode = 1 }
   out(`슬롯: ${name}\n화면: ${viewerUrl(slot)}\n사본: ${slot.project}`)
   const r = await askAgent(slot)
   if (r.kind === 'ok') {
@@ -168,8 +235,9 @@ async function up(p: Parsed): Promise<void> {
 /**
  * [원본 코드 반영]
  * - 꺼져 있으면 파일을 먼저 맞추고 켠다. 켠 뒤에 맞추면 임포트와 컴파일을 두 번 한다
+ * - keep 이면 전에 고친 파일이 모두 들어 있어야 한다. 빠진 것이 있으면 실패한다
  */
-async function sync(name: string, keep: boolean, replay: boolean): Promise<void> {
+async function sync(name: string, keep: boolean, replay: boolean, note?: string): Promise<void> {
   let result: SyncResult | undefined
   // 꺼졌는지는 잠금 안에서 본다. 기다리는 동안 다른 rt 가 켰으면 켜진 에디터에 반영해야 한다
   const unlock = await lockSlot(name, info)
@@ -177,18 +245,17 @@ async function sync(name: string, keep: boolean, replay: boolean): Promise<void>
     const slot = loadSlot(name)
     if (slot.created && !await isAlive(slot.editorPid, slot.project)) result = await syncSlot(slot, keep)
   } finally { unlock() }
+  const slot = keep ? await ready(name) : await ensureSlot(name, info)
   if (result) {
-    const slot = await ensureSlot(name, info)
     const s = await waitCalm(slot)
-    begin(name, 'ai', 'sync', syncText(result))(s.compileFailed)
+    begin(name, 'ai', 'sync', note ?? syncText(result))(s.compileFailed)
     if (s.compileFailed) throw new CompileError(result, s.compileErrors.join('\n'))
   } else {
-    const slot = await ensureSlot(name, info)
     if (replay) await working(name, 'stop', '게임 정지', () => stop(slot))
-    result = await working(name, 'sync', '바뀐 코드 반영', async () => {
+    result = await working(name, 'sync', note ?? '바뀐 코드 반영', async () => {
       const unlock = await lockSlot(name, info)
       try { return await syncRunning(slot, keep) } finally { unlock() }
-    }, syncText)
+    }, note ? undefined : syncText)
   }
   reportSync(result)
 }
@@ -203,11 +270,11 @@ async function status(name: string, asJson: boolean): Promise<void> {
     return
   }
   const text = opening ? `여는 중 (${slot.starting!.step})`
-    : slot.starting ? `여는 작업이 중간에 끊김. 이어서 하기: unity-rt up ${name}`
+    : slot.starting ? `여는 작업이 중간에 끊김. 이어서 하기: unity-rt open ${name}`
     : !editorAlive ? `꺼짐${slot.failed ? ` - ${slot.failed.title}\n${slot.failed.detail}` : slot.stopped ? ` - ${slot.stopped.why}` : ''}`
     : reply?.kind !== 'ok' ? (reply?.kind === 'slow' ? '에디터가 바쁨' : '코드를 다시 불러오는 중')
       : reply.state.isCompiling ? '컴파일 중' : reply.state.compileFailed ? `컴파일 오류\n${reply.state.compileErrors.join('\n')}` : describe(reply.state)
-  out(`슬롯: ${name} (원본 ${slot.source})\n상태: ${text}\n화면: ${viewer ? `${viewerUrl(slot)} (열린 탭 ${viewer.tabs}개)` : '꺼짐'}\n사본: ${slot.project}`)
+  out(`슬롯: ${name} (원본 ${slot.source})\n상태: ${text}\n화면: ${viewer ? `${viewerUrl(slot)} (열린 탭 ${viewer.tabs}개)` : '꺼짐'}\n사본: ${slot.created ? slot.project : '아직 없음. 켤 때 만들고, 전에 고친 파일이 있으면 같이 넣음'}`)
   const edits = await copyEdits(slot)
   if (edits.length > 0) out(`사본에서 바뀐 파일: ${edits.slice(0, 20).join(', ')}`)
   out(`마지막 사용: ${ago(idle)}, 쓰는 세션 ${owners.length}개`)
@@ -217,7 +284,7 @@ const ago = (sec: number) => sec < 60 ? '방금' : sec < 3600 ? `${Math.floor(se
 
 async function list(): Promise<void> {
   const names = slotNames()
-  if (names.length === 0) { out('슬롯 없음. 먼저 실행: unity-rt up <프로젝트 폴더>'); return }
+  if (names.length === 0) { out('슬롯 없음. 열기: unity-rt open <프로젝트 폴더>'); return }
   const me = await findSession()
   const rows = await Promise.all(names.map(async n => {
     const slot = loadSlot(n)
@@ -235,7 +302,7 @@ async function list(): Promise<void> {
 type LogEntry = { timestampUtc: string, level: string, message: string, stackTrace?: string }
 
 async function logs(name: string, p: Parsed): Promise<void> {
-  const slot = await ensureSlot(name, info)
+  const slot = await ready(name)
   const level = p.opt.level ?? 'log'
   if (!['log', 'warn', 'error'].includes(level)) throw new Error('--level 은 log, warn, error 중 하나')
   // 공식 패키지가 보관하는 최대 줄 수
@@ -279,20 +346,73 @@ function saveShot(name: string, target: string | undefined, png: Buffer): string
 }
 
 /**
+ * [Unity 끄기]
+ * - 다른 세션이 쓰는 중이면 실패한다. 잠금을 기다리는 사이 쓰기 시작했을 수 있어 잠금 안에서 다시 본다
+ * - then: 잠금 안에서 이어서 할 일
+ */
+async function turnOff(name: string, why: string, then?: () => Promise<void>): Promise<void> {
+  const refuse = async () => {
+    if (await usedByOthers(name)) throw new Error(`다른 세션이 쓰는 중이라 끄지 않음: ${name}. 그 세션이 쓰지 않으면 자동으로 꺼지고 지워짐`)
+  }
+  await refuse()
+  const unlock = await lockSlot(name, info)
+  try {
+    await refuse()
+    await stopEditor(name, why)
+    await then?.()
+  } finally { unlock() }
+}
+
+async function close(name: string): Promise<void> {
+  await turnOff(name, '요청으로 껐어요.', async () => {
+    await stopViewer(loadSlot(name))
+    const backup = await removeSlot(name)
+    out(`[rt] 끄고 사본을 지움: ${name}${backup ? `. 사본에서 고친 파일 보관: ${backup}` : ''}`)
+  })
+  emptyTrash()
+}
+
+async function clean(now: boolean): Promise<void> {
+  const all = await tidy(now)
+  const removed = all.filter(t => t.removed)
+  out(removed.length === 0 ? '지울 사본 없음' : `안 쓰는 사본 ${removed.length}개를 지움`)
+  for (const t of all) out(`  ${t.name}: ${t.removed ? `지움${t.backup ? `. 고친 파일 보관: ${t.backup}` : ''}` : `슬롯은 남김 - ${t.why}`}`)
+}
+
+/**
+ * [Unity 다시 켜기]
+ * - 끈 사이 원본의 최신 코드를 반영한다. 켜질 때 멈추는 코드가 사본에 들어갔으면 그대로는 또 멈춘다
+ */
+async function restart(name: string): Promise<void> {
+  let result: SyncResult | undefined
+  await turnOff(name, '다시 켜는 중이에요.', async () => {
+    const slot = loadSlot(name)
+    if (slot.created) result = await syncSlot(slot, true)
+  })
+  if (result) reportSync(result)
+  const slot = await ready(name)
+  await offerViewer(slot, info)
+  const s = await waitCalm(slot)
+  if (s.compileFailed) throw new Error(`컴파일 오류\n${s.compileErrors.join('\n')}`)
+  out(describe(s))
+}
+
+/**
  * [공식 Unity CLI 그대로 실행]
  * - --project-path 는 rt 가 붙인다. 사용자 에디터를 가리키지 못하게 막는다
  */
 async function passthrough(argv: string[]): Promise<void> {
+  const at = argv.indexOf('--note'), note = at < 0 ? undefined : argv.splice(at, 2)[1]
   const p: Parsed = { args: argv, opt: {}, flag: new Set() }
   const name = await pickSlot(p, [1, Infinity])
   const args = p.args
   if (args.length === 0) throw new Error(USAGE)
   if (args.includes('--project-path')) throw new Error('--project-path 는 rt 가 붙임. 빼고 다시 실행')
-  if (args.includes('capture') && args.includes('screen')) throw new Error('--source screen 은 사용자 화면에 Unity 창을 띄움. 대신: unity-rt shot')
-  const slot = await ensureSlot(name, info)
+  if (args.includes('capture') && args.includes('screen')) throw new Error('--source screen 은 사용자 화면에 Unity 창을 띄움. 대신: unity-rt screenshot')
+  const slot = await ready(name)
   await offerViewer(slot, info)
   await requireCli(slot)
-  const code = await working(name, 'other', 'Unity 명령 실행', () => new Promise<number>((ok, fail) => {
+  const code = await working(name, 'other', note ?? 'Unity 명령 실행', () => new Promise<number>((ok, fail) => {
     const child = spawn('unity', ['--no-banner', '--non-interactive', 'command', '--project-path', slot.project, ...args], { stdio: 'inherit', env: UTF8_ENV })
     child.on('error', fail)
     child.on('close', c => ok(c ?? 1))
@@ -315,37 +435,41 @@ async function main(): Promise<void> {
   const [cmd, ...argv] = process.argv.slice(2)
   if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') { out(USAGE); return }
   if (cmd === 'unity') return passthrough(argv)
-  if (!Object.hasOwn(OPTIONS, cmd)) throw new Error(`없는 명령: ${cmd}\n${USAGE}`)
+  if (!Object.hasOwn(OPTIONS, cmd)) {
+    const near = Object.hasOwn(SIMILAR, cmd) ? SIMILAR[cmd] : undefined
+    throw new Error(near ? `${cmd} 명령은 없음. 대신: unity-rt ${near}` : `없는 명령: ${cmd}\n${USAGE}`)
+  }
   const p = parse(cmd, argv)
-  if (cmd === 'up') return up(p)
+  // 슬롯을 고르지 않는 명령. 'clean 이름' 을 하나만 지우는 것으로 알고 쓰면 모두 지워진다
+  if (['open', 'list', 'clean', 'tidy'].includes(cmd) && p.args.length > OPTIONS[cmd].args[1])
+    throw new Error(`필요 없는 인자: ${p.args.slice(OPTIONS[cmd].args[1]).join(' ')}${cmd === 'clean' ? '. 하나만 지우기: unity-rt close <이름>' : ''}\n${USAGE}`)
+  if (cmd === 'open') return open(p)
   if (cmd === 'list') return list()
+  if (cmd === 'clean' || cmd === 'tidy') return clean(cmd === 'clean')
 
   const name = await pickSlot(p, OPTIONS[cmd].args)
   if (cmd === 'view') return serveViewer(name, Number(p.opt.port ?? await freePort()))
-  if (cmd === 'open') { await ensureSlot(name, info, 'user'); return }
+  if (cmd === 'wake') { await ensureSlot(name, info, 'user'); return }
   if (cmd === 'status') return status(name, p.flag.has('json'))
   if (cmd === 'logs') return logs(name, p)
-  if (cmd === 'down') {
-    const slot = loadSlot(name), remove = p.flag.has('rm')
-    if (remove && await usedByOthers(name)) throw new Error(`${name} 은 다른 세션이 쓰는 중이라 지우지 않음`)
-    const unlock = await lockSlot(name, info)
-    try {
-      await stopEditor(name, remove ? '사본을 지웠어요.' : '요청으로 껐어요.')
-      await stopViewer(slot)
-      for (const d of ['owners', 'busy']) rmSync(join(slotDir(name), d), { recursive: true, force: true })
-    } finally { unlock() }
-    if (remove) rmSync(slotDir(name), { recursive: true, force: true })
-    out(remove ? `[rt] ${name} 을 끄고 사본을 지움` : `[rt] ${name} 을 끔`)
-    return
-  }
+  if (cmd === 'close') return close(name)
+  if (cmd === 'restart') return restart(name)
   if (cmd === 'sync') {
-    await sync(name, p.flag.has('keep'), p.flag.has('play'))
-    if (p.flag.has('play')) out(describe(await working(name, 'play', '게임 시작', () => play(loadSlot(name), undefined, 300_000))))
+    const keep = p.flag.has('keep')
+    await sync(name, keep, p.flag.has('play'), p.opt.note)
+    const { leftOut } = loadSlot(name)
+    if (!keep && leftOut) {
+      // 모두 원본으로 되돌리라고 한 것이라 빠진 파일이 없어도 된다. 어디에 있는지만 알린다
+      out(`[rt] ${leftOutText(loadSlot(name), leftOut)}`)
+      const unlock = await lockSlot(name, info)
+      try { updateSlot(name, { leftOut: undefined }) } finally { unlock() }
+    }
+    if (p.flag.has('play')) out(describe(await working(name, 'play', p.opt.note ?? '게임 시작', () => play(loadSlot(name), undefined, 300_000))))
     await offerViewer(loadSlot(name), info)
     return
   }
 
-  const slot = await ensureSlot(name, info)
+  const slot = await ready(name)
   await offerViewer(slot, info)
   const note = p.opt.note
   if (CONTROL[cmd]) out(describe(await working(name, cmd as Kind, note ?? CONTROL[cmd].text, () => CONTROL[cmd].run(slot, p))))
@@ -366,7 +490,7 @@ async function main(): Promise<void> {
   } else if (cmd === 'wait') {
     const frame = await working(name, 'wait', note ?? (p.flag.has('pause') ? '조건이 맞으면 멈추도록 대기' : '조건 대기'), () => waitCondition(slot, p.args[0], p.flag.has('pause'), seconds(p.opt.timeout, 60)))
     out(`프레임 ${frame} 에서 참이 됨${p.flag.has('pause') ? '. 일시정지함' : ''}`)
-  } else if (cmd === 'shot') {
+  } else if (cmd === 'screenshot') {
     if (p.args[0] && extname(p.args[0]).toLowerCase() !== '.png') throw new Error(`저장할 파일은 .png 여야 함: ${p.args[0]}`)
     out(saveShot(name, p.args[0], await working(name, 'other', note ?? '화면 저장', () => shot(slot))))
   } else if (cmd === 'size') {

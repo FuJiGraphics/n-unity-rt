@@ -129,7 +129,7 @@ const elapsed = since => {
 const during = since => now() - since >= 3000 ? `${elapsed(since)}째` : ''
 const line = (...parts) => parts.filter(Boolean).join(', ')
 const usual = ms => ms < 95000 ? `${Math.ceil(ms / 10000) * 10}초` : `${Math.round(ms / 60000)}분`
-const WAKE_HINT = '채팅에서 이어서 시키면 다시 켜져요'
+const WAKE_HINT = '채팅에서 이어서 시키면 다시 열려요'
 
 /**
  * [상태 -> 화면]

@@ -27,7 +27,7 @@ export function begin(name: string, who: Entry['who'], kind: Kind, text: string)
   const entry: Entry = { id: `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, at: Date.now(), who, kind, text, pid: process.pid }
   appendFileSync(file, JSON.stringify(entry) + '\n')
   return (failed, newText) => {
-    // down --rm 으로 폴더째 지운 뒤면 남길 곳이 없다
+    // 슬롯을 지운 뒤면 남길 곳이 없다
     if (existsSync(file)) appendFileSync(file, JSON.stringify({ id: entry.id, end: Date.now(), failed, text: newText }) + '\n')
   }
 }

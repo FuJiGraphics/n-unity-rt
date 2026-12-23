@@ -35,7 +35,7 @@ const BUSY_MS = 1500
 // 컴파일이 끝난 뒤 코드를 다시 불러오기 시작할 때까지의 간격 (실측 0.25초)
 const RELOAD_GAP_MS = 2000
 // 코드를 다시 불러오는 데 이보다 오래 걸리면 더 기다려도 되는지 알 수 없다
-const REFUSED_LIMIT_MS = 180_000
+export const REFUSED_LIMIT_MS = 180_000
 
 export function decide(i: Inputs): Verdict {
   const { slot, reply, last } = i
@@ -51,7 +51,7 @@ export function decide(i: Inputs): Verdict {
   if (reply.kind !== 'ok') {
     if (!last) return { phase: 'starting' }
     if (reply.kind === 'refused' && i.refusedMs > REFUSED_LIMIT_MS)
-      return { phase: 'failed', title: '응답 없음', hint: '채팅에서 다시 켜 달라고 하세요', error: `${Math.round(i.refusedMs / 1000)}초 동안 Unity 에 연결되지 않음` }
+      return { phase: 'failed', title: '응답 없음', hint: '곧 자동으로 꺼져요. 그다음 다시 켤 수 있어요', error: `${Math.round(i.refusedMs / 1000)}초 동안 Unity 에 연결되지 않음` }
     if (known) return { phase: known }
     if (reply.kind === 'slow') return { phase: 'busy' }
     // 연결 거부는 코드를 다시 불러오는 중이라는 뜻이다. 직전에 Play 로 넘어가던 중이었으면 게임 시작이다

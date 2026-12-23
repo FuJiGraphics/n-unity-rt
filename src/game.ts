@@ -2,20 +2,24 @@
 import { join } from 'node:path'
 import { agentPort, type AgentState, askAgent, tellAgent } from './agent.ts'
 import { clearImportPending, importPending, pipelineReady, type Slot, slotDir, type SyncResult, syncSlot } from './slot.ts'
+import { REFUSED_LIMIT_MS } from './phase.ts'
 import { isAlive, sleep } from './sys.ts'
 import { cliError, unity } from './unity.ts'
 
 /**
  * [상태가 조건에 맞을 때까지 대기]
  * - 바쁘거나 코드를 다시 불러오는 동안은 계속 기다린다. 에디터가 꺼지면 바로 실패한다
+ * - 오래 연결을 거부하면 멈춘 것이다. 계속 기다리면 잠금을 잡고 있어 다시 켜지도 못한다
  * - done 이 문자열을 던지면(throw) 그대로 실패한다
  * - 반환값: 조건에 맞은 상태
  */
 async function waitState(slot: Slot, what: string, timeoutMs: number, done: (s: AgentState) => boolean): Promise<AgentState> {
   const start = Date.now()
-  let seen: AgentState | undefined
+  let seen: AgentState | undefined, refusedAt = 0
   while (Date.now() - start < timeoutMs) {
     const r = await askAgent(slot)
+    refusedAt = r.kind === 'refused' ? refusedAt || Date.now() : 0
+    if (refusedAt && Date.now() - refusedAt > REFUSED_LIMIT_MS) throw new Error(`${what} 중 Unity 가 응답하지 않음. 다시 켜기: unity-rt restart ${slot.name}`)
     if (r.kind === 'ok') { seen = r.state; if (done(r.state)) return r.state }
     else if (!await isAlive(slot.editorPid, slot.project)) throw new Error(`${what} 중 Unity 가 꺼짐. 로그: ${join(slotDir(slot.name), 'editor.log')}`)
     await sleep(150)

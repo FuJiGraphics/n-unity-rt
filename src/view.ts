@@ -7,11 +7,12 @@ import { createServer, type IncomingMessage, request, type ServerResponse } from
 import { join } from 'node:path'
 import { type AgentReply, type AgentState, agentPort, askAgent, type CommandReply, tellAgent } from './agent.ts'
 import { ROOT, VERSION } from './files.ts'
-import { IDLE_MS, isOpening, lastUsed, liveOwners, markUsed, OWNER_GRACE_MS, ownersGone, stopReason } from './life.ts'
-import { decide, type Verdict } from './phase.ts'
+import { isOpening, liveOwners, ownersGone, stopReason } from './life.ts'
+import { decide, REFUSED_LIMIT_MS, type Verdict } from './phase.ts'
 import { begin, type Entry, type Kind, readRecent, summarize } from './recent.ts'
-import { loadSlot, type Slot, slotDir, stopEditor, tryLockSlot, updateSlot, verifySlotPorts } from './slot.ts'
+import { loadSlot, markUsed, type Slot, slotDir, stopEditor, tryLockSlot, updateSlot, verifySlotPorts } from './slot.ts'
 import { freePort, isAlive, sleep, terminate } from './sys.ts'
+import { discardCopy, editedRecently, emptyTrash, removeSlot } from './tidy.ts'
 
 const RT = join(ROOT, 'bin', 'rt.ts')
 
@@ -65,15 +66,19 @@ export async function spawnViewer(slot: Slot): Promise<Slot> {
   throw new Error(`화면 서버를 띄우지 못함. 로그: ${join(slotDir(slot.name), 'viewer.log')}`)
 }
 
+export async function viewerAlive(slot: Slot): Promise<boolean> {
+  return isAlive(slot.viewerPid, viewerMarker(slot.name))
+}
+
 /**
  * [뷰어 서버 종료]
  * - 열려 있는 페이지가 꺼진 이유를 받아 갈 시간을 준 뒤 끝낸다
  */
 export async function stopViewer(slot: Slot): Promise<void> {
-  if (!await isAlive(slot.viewerPid, viewerMarker(slot.name))) return
+  if (!await viewerAlive(slot)) return
   await sleep(1200)
   terminate(slot.viewerPid!)
-  for (let i = 0; i < 50 && await isAlive(slot.viewerPid, viewerMarker(slot.name)); i++) await sleep(60)
+  for (let i = 0; i < 50 && await viewerAlive(slot); i++) await sleep(60)
 }
 
 // ---------------- 서버 ----------------
@@ -107,6 +112,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
   let verdict: Verdict = { phase: 'off', why: '' }
   let since = Date.now(), sinceKey = ''
   let closing = ''
+  let waking = false
   const tabs = new Map<string, { at: number, visible: boolean }>()
 
   const watching = () => [...tabs.values()].some(t => t.visible && Date.now() - t.at < VISIBLE_MS)
@@ -139,6 +145,8 @@ export async function serveViewer(name: string, port: number): Promise<void> {
       wantStop: intent?.kind === 'stop' || kinds.has('stop'),
       refusedMs: refusedAt ? Date.now() - refusedAt : 0,
     })
+    // 다시 켜기를 누른 뒤 켜는 rt 가 상태를 쓸 때까지 1초쯤 걸린다. 그동안 버튼이 다시 보이지 않게 한다
+    if (waking && !editorAlive && (verdict.phase === 'off' || verdict.phase === 'failed')) verdict = { phase: 'starting' }
     const key = `${verdict.phase} ${verdict.phase === 'live' ? `${last?.isPlaying} ${last?.isPaused}` : ''}`
     if (key !== sinceKey) { sinceKey = key; since = verdict.phase === 'starting' && slot.starting ? slot.starting.at : Date.now() }
   }
@@ -151,6 +159,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
   }
 
   async function poll(): Promise<void> {
+    if (closing) return
     const fresh = loadSlot(name)
     if (fresh.editorPid !== slot.editorPid) { last = undefined; hadFrame = false; refusedAt = 0; reply = { kind: 'refused' } }
     slot = fresh
@@ -195,17 +204,23 @@ export async function serveViewer(name: string, port: number): Promise<void> {
   /**
    * [뷰어 끝내기]
    * - 잠시 이유를 알린 뒤 끝난다. 그동안 들어온 rt 는 closing 을 보고 새 뷰어를 띄운다
+   * - last: 끝나기 전에 마쳐야 하는 일
    */
-  function close(why: string): void {
+  async function close(why: string, last?: () => Promise<unknown>): Promise<void> {
     if (closing) return
     closing = why
     verdict = { phase: 'off', why }
     log(`종료: ${why}`)
-    setTimeout(() => process.exit(0), 3000)
+    try { await last?.() } finally { setTimeout(() => process.exit(0), 3000) }
   }
 
   let goneAt: number | undefined
   let rounds = 0, tendedAt = Date.now()
+  /**
+   * [자동으로 끄고 지우기]
+   * - 에디터를 먼저 끄고, 더 오래 쓰지 않으면 사본을 지운다
+   * - 쓰던 세션이 살아 있으면 사본만 지우고 기다린다. 다시 쓰면 고친 파일까지 넣어 새로 만든다
+   */
   async function tend(): Promise<void> {
     // 컴퓨터가 잠들었다 깨면 그동안을 쓰지 않은 시간으로 세지 않는다
     const slept = Date.now() - tendedAt > 30_000
@@ -214,26 +229,33 @@ export async function serveViewer(name: string, port: number): Promise<void> {
     // 켜는 중인 rt 가 있으면 그 rt 가 책임진다. 세션이 끝난 뒤 다시 켰으면 유예 시간도 처음부터 센다
     if (starterAlive || closing) { goneAt = undefined; return }
     goneAt = await ownersGone(name) ? goneAt ?? Date.now() : undefined
-    if (!editorAlive) {
-      const noOwner = goneAt ? Date.now() - goneAt > OWNER_GRACE_MS : (await liveOwners(name)).length === 0 && Date.now() - lastUsed(name) > IDLE_MS
-      if (noOwner) close(slot.stopped?.why ?? '작업하던 AI 세션이 끝났어요.')
-      return
-    }
-    const due = await stopReason(slot, watching(), goneAt)
-    const checkPorts = ++rounds % 4 === 0
-    if (!due && !checkPorts) return
+    // 한 번 연결됐던 Unity 가 오래 연결을 거부하면 멈춘 것이다. 꺼야 다시 켤 수 있다
+    const hung = () => editorAlive && last && refusedAt > 0 && Date.now() - refusedAt > REFUSED_LIMIT_MS
+    const decideStop = async () => hung() ? { what: 'editor' as const, why: 'Unity 가 응답하지 않아 껐어요.' } : stopReason(name, editorAlive, watching(), goneAt)
+    const due = await decideStop()
+    // 사본을 이미 지웠으면 쓰던 세션이 끝나기만 기다린다
+    const nothing = due?.what === 'copy' && !slot.created && (await liveOwners(name)).length > 0
+    // 컴파일, Play 뒤에 패키지가 프로세스를 다시 띄울 수 있어 포트는 계속 확인한다
+    const checkPorts = editorAlive && ++rounds % 4 === 0
+    if ((!due || nothing) && !checkPorts) return
     // rt 명령이 잠금을 잡고 있으면 다음 주기에. 잠금 안에서 다시 판단해 그사이 들어온 사용을 놓치지 않는다
     const unlock = await tryLockSlot(name)
     if (!unlock) return
     try {
-      // 컴파일, Play 뒤에 패키지가 프로세스를 다시 띄울 수 있어 계속 확인한다
-      if (checkPorts) await verifySlotPorts(loadSlot(name))
-      goneAt = await ownersGone(name) ? goneAt : undefined
-      const reason = due && await stopReason(loadSlot(name), watching(), goneAt)
+      const now = loadSlot(name)
+      if (checkPorts) await verifySlotPorts(now)
+      // 이 순서로 본다. 그 뒤에 세션이 끝나면 사본만 지우고 유예 시간을 센다
+      const live = (await liveOwners(name)).length
+      goneAt = await ownersGone(name) ? goneAt ?? Date.now() : undefined
+      editorAlive = await isAlive(now.editorPid, now.project)
+      const reason = due && await decideStop()
       if (!reason) return
+      if (reason.what === 'editor') { log(reason.why); await stopEditor(name, reason.why); return }
+      if (await editedRecently(now)) { markUsed(name); return }
       log(reason.why)
-      await stopEditor(name, reason.why)
-      if (reason.scope === 'all') close(reason.why)
+      if (live === 0) await close(now.stopped?.why ?? reason.why, () => removeSlot(name))
+      else if (now.created) await discardCopy(name)
+      emptyTrash()
     } finally { unlock() }
   }
 
@@ -242,7 +264,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
       try { await work() } catch (e) {
         const message = (e as Error).message
         log(`오류: ${message}`)
-        if (message.startsWith('슬롯 없음')) close('사본을 지웠어요.')
+        if (message.startsWith('슬롯 없음')) await close('사본을 지웠어요.')
       }
       await sleep(interval())
     }
@@ -268,6 +290,8 @@ export async function serveViewer(name: string, port: number): Promise<void> {
 
   async function act(action: string): Promise<CommandReply> {
     const { kind, text } = ACTIONS[action]
+    // 로그인을 건너뛰는 코드가 빠졌을 수 있다. 그대로 시작하면 실제 서버에 붙는다
+    if (kind === 'play' && slot.leftOut) return { ok: false, error: 'AI 가 넣은 임시 코드가 일부 빠졌어요. 채팅에서 이어서 시키세요' }
     markUsed(name)
     const end = begin(name, 'user', kind, text)
     const r = await tellAgent(slot, action)
@@ -279,15 +303,14 @@ export async function serveViewer(name: string, port: number): Promise<void> {
     return r
   }
 
-  let waking = false
   function wake(): void {
     if (waking || editorAlive) return
     waking = true
     const out = openSync(join(slotDir(name), 'viewer.log'), 'a')
-    spawn(process.execPath, [RT, 'open', name], { stdio: ['ignore', out, out] })
+    spawn(process.execPath, [RT, 'wake', name], { stdio: ['ignore', out, out] })
       .on('close', () => { waking = false })
       // 이 서버가 떠 있는 동안 Node 를 업데이트하면 실행 파일 경로가 없어진다
-      .on('error', e => { waking = false; log(`다시 켜기 실패: ${e.message}`); notice = { at: Date.now(), title: '열지 못함', detail: '채팅에서 이어서 시키면 다시 켜져요' } })
+      .on('error', e => { waking = false; log(`다시 켜기 실패: ${e.message}`); notice = { at: Date.now(), title: '열지 못함', detail: '채팅에서 이어서 시키면 다시 열려요' } })
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -301,7 +324,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
       if (tab) tabs.set(tab, { at: Date.now(), visible: url.searchParams.get('visible') === '1' })
       json(res, 200, status())
     } else if (req.method === 'GET' && url.pathname === '/rt/stream') relay(res, () => editorAlive ? agentPort(slot) : undefined)
-    else if (req.method === 'POST' && url.pathname === '/rt/wake') { wake(); json(res, 200, { ok: true }) }
+    else if (req.method === 'POST' && url.pathname === '/rt/wake') { wake(); judge(); json(res, 200, { ok: true, status: status() }) }
     else if (req.method === 'POST' && Object.hasOwn(ACTIONS, url.pathname.replace('/rt/do/', ''))) {
       const r = await act(url.pathname.replace('/rt/do/', ''))
       json(res, 200, { ok: r.ok, error: r.error, status: status() })
