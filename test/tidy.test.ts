@@ -504,7 +504,7 @@ function rt(...args: string[]): { ok: boolean, text: string } {
 test('열다가 끊긴 사본은 원본을 반영하기 전까지 쓰지 못한다', async () => {
   await fake('끊김')
   setStale('끊김', true)
-  for (const command of [['play', '끊김'], ['sync', '끊김', '--keep'], ['restart', '끊김']]) assert.match(rt(...command).text, /먼저 열기: unity-rt open 끊김/)
+  for (const command of [['play', '끊김'], ['sync', '끊김', '--keep']]) assert.match(rt(...command).text, /먼저 열기: unity-rt open 끊김/)
   await syncSlot(loadSlot('끊김'), false)
   assert.equal(isStale('끊김'), false)
 })

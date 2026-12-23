@@ -238,8 +238,12 @@ async function open(p: Parsed): Promise<void> {
       const unlock = await lockSlot(name, info)
       try { await archiveSaved(name) } finally { unlock() }
     }
-    if (empty || skip) await ensureSlot(name, info)
-    else await sync(name, false, false)
+    if (empty || skip) {
+      await ensureSlot(name, info)
+      // 기다리는 사이 화면의 다시 켜기가 사본을 만들었으면 이전 세션이 고친 파일이 들어 있다
+      if (isStale(name) && leave) await sync(name, false, false)
+      setStale(name, false)
+    } else await sync(name, false, false)
   } catch (e) {
     // 기다리는 사이 자동 정리가 지운 슬롯이면 새로 만든다
     if (slotExists(name)) throw e
@@ -468,13 +472,15 @@ async function clean(now: boolean): Promise<void> {
 /**
  * [Unity 다시 켜기]
  * - 끈 사이 원본의 최신 코드를 반영한다. 켜질 때 멈추는 코드가 사본에 들어갔으면 그대로는 또 멈춘다
+ * - 열다가 끊긴 사본이어도 막지 않는다. Unity 가 멈춰 있으면 open 이 끝나지 못한다. 이전 세션이 고친 파일은 open 과 같이 보관하고 되돌린다
  */
 async function restart(name: string): Promise<void> {
-  await assertOpened(name)
+  const stale = isStale(name)
+  if (!stale) await assertOpened(name)
   let result: SyncResult | undefined
   await turnOff(name, '다시 켜는 중이에요.', async () => {
     const slot = loadSlot(name)
-    if (slot.created) result = await syncSlot(slot, true)
+    if (slot.created) result = await syncSlot(slot, !stale || isProtected(name))
   })
   if (result) reportSync(result)
   const slot = await ready(name)
