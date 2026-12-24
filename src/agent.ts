@@ -13,6 +13,33 @@ export const AGENT_PACKAGE = 'com.fujigraphics.unity-rt-agent'
 export const AGENT_CONFIG = 'Library/unity-rt.json'
 
 const AGENT_DLL = 'UnityRt.Editor.dll'
+/**
+ * [에이전트 dll 의 임포트 설정]
+ * - isExplicitlyReferenced: 프로젝트의 어셈블리가 자동으로 참조하지 않게 한다. 참조하면 에이전트가 바뀔 때마다 프로젝트 전체를 다시 컴파일한다 (작은 프로젝트에서 28초, 실측)
+ * - 모든 버전이 읽는 옛 형식(serializedVersion 2)으로 쓴다. 새 형식은 옛 버전이 읽지 못해 에이전트를 불러오지 않는다 (2022.3 에서 실측)
+ */
+const AGENT_META = `fileFormatVersion: 2
+guid: 5f0c1f6e0b7d4a5e9c3a7d21c4e8b960
+PluginImporter:
+  externalObjects: {}
+  serializedVersion: 2
+  isExplicitlyReferenced: 1
+  validateReferences: 0
+  platformData:
+  - first:
+      Any:
+    second:
+      enabled: 0
+      settings: {}
+  - first:
+      Editor: Editor
+    second:
+      enabled: 1
+      settings:
+        DefaultValueInitialized: true
+`
+// 켤 때 이 dll 을 옛 API 에서 새 API 로 바꾸는 검사에서 뺀다. 그 버전의 Unity 로 컴파일했으므로 바꿀 것이 없다
+export const AGENT_ASSET = `Packages/${AGENT_PACKAGE}/Editor/${AGENT_DLL}`
 // 사본의 기기 ID 를 바꾸는 라이브러리 (agent/device_id.c). 에이전트가 Library 에서 불러온다
 const DEVICE_ID = 'device-id.dylib'
 const SOURCES = readdirSync(join(ROOT, 'agent')).filter(f => f.endsWith('.cs')).sort().map(f => join(ROOT, 'agent', f))
@@ -41,7 +68,7 @@ async function buildAgent(editorVersion: string): Promise<string> {
   ]
   const tmp = join(outDir, `build-${process.pid}`)
   mkdirSync(tmp, { recursive: true })
-  const r = await run(dotnet, [csc, '-nologo', '-noconfig', '-nostdlib', '-target:library', '-optimize', '-langversion:9',
+  const r = await run(dotnet, [csc, '-nologo', '-noconfig', '-nostdlib', '-target:library', '-optimize', '-unsafe', '-langversion:9',
     '-nowarn:0649', `-out:${join(tmp, AGENT_DLL)}`, ...refs.map(f => `-r:${f}`), ...SOURCES])
   if (!r.ok) throw new Error(`에이전트 컴파일 실패 (Unity ${editorVersion})\n${(r.stdout || r.stderr).trim().split('\n').slice(0, 10).join('\n')}`)
   // 다른 세션이 동시에 만들었을 수 있다. 폴더째 바꾸면 한쪽이 실패하므로 파일만 바꿔 넣는다 (내용은 같다)
@@ -65,6 +92,7 @@ export async function installAgent(slot: Slot): Promise<void> {
     mkdirSync(join(dir, 'Editor'), { recursive: true })
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: AGENT_PACKAGE, version: '1.0.0', displayName: 'unity-rt agent (slot copy only)' }, null, 2))
     copyFileSync(dll, target)
+    writeFileSync(`${target}.meta`, AGENT_META)
   }
   const old = readConfig(slot)
   // 원본을 Unity 로 연 적이 없으면 Library 가 없다
@@ -98,6 +126,8 @@ export type AgentState = {
   // 코드를 다시 불러오지 않고 시작했는지
   fast: boolean
   frame: number, scene: string, cameras: number, width: number, height: number
+  // 게임을 시작한 뒤 난 오류 수, 배속 (1 보통, 0 최대)
+  errors: number, speed: number
   // 게임 소리를 껐는지. 켤 때 끈다
   muted: boolean
   screenError: string | null, commandError: string | null
@@ -105,6 +135,9 @@ export type AgentState = {
   deviceIdError: string | null
   tickAgeMs: number, shownFrame: number, streams: number
 }
+
+// 명령을 받을 수 있는 상태. 임포트가 메인 스레드를 막는 동안에는 isUpdating 이 갱신되지 않으므로 마지막으로 돈 시각도 본다
+export const isCalm = (s: AgentState) => !s.isCompiling && !s.isUpdating && !s.isResolving && s.tickAgeMs < 1000
 
 // ok: 응답함, refused: 연결할 수 없음 (켜는 중이거나 도메인 리로드 중), slow: 연결은 됐는데 응답이 늦음
 export type AgentReply = { kind: 'ok', state: AgentState } | { kind: 'refused' } | { kind: 'slow' }
@@ -144,6 +177,22 @@ export async function tellAgent(slot: Slot, action: string, query: Record<string
     return { ok: true, accepted: true }
   }
   return await r.json().catch(() => ({ ok: true, accepted: true })) as CommandReply
+}
+
+/**
+ * [에이전트에 묻고 결과 받기]
+ * - 누르기, 목록처럼 끝난 결과가 필요한 것. 실패하면 에이전트가 준 이유를 던진다
+ */
+export async function queryAgent<T>(slot: Slot, method: 'GET' | 'POST', route: string, query: Record<string, string> = {}, timeoutMs = 30_000): Promise<T> {
+  let reply: T & { ok: boolean, error?: string }
+  try {
+    const r = await fetch(`http://127.0.0.1:${agentPort(slot)}/${route}?${new URLSearchParams(query)}`, { method, signal: AbortSignal.timeout(timeoutMs) })
+    reply = await r.json() as T & { ok: boolean, error?: string }
+  } catch (e) {
+    throw new Error((e as Error).name === 'TimeoutError' ? `Unity 가 ${Math.round(timeoutMs / 1000)}초 동안 응답하지 않음. 계속되면: unity-rt restart ${slot.name}` : `Unity 와 연결이 끊김. 확인: unity-rt status ${slot.name}`)
+  }
+  if (!reply.ok) throw new Error(reply.error)
+  return reply
 }
 
 export async function movePort(slot: Slot): Promise<void> {

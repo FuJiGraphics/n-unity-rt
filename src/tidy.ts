@@ -10,7 +10,8 @@ import { spawn } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ROOT, RT_HOME, writeAtomic } from './files.ts'
-import { COPY_MS, copyExpired, copyLife, isBusy, liveOwners } from './life.ts'
+import { COPY_MS, copyExpired, copyLife, isBusy, liveOwners, waitReaders } from './life.ts'
+import { findLibrary } from './library.ts'
 import { backupFiles, copyEdits, copyFiles, createCopy, EDITS, isProtected, loadSlot, notFolderAbove, setKept, type Slot, slotDir, slotExists, slotNames, sourceChanges, tryLockSlot, updateSlot } from './slot.ts'
 import { homeDir } from './home.ts'
 import { findSession, isAlive } from './sys.ts'
@@ -33,7 +34,8 @@ function moveToTrash(path: string): void {
  */
 export function emptyTrash(): void {
   const left = existsSync(TRASH) ? readdirSync(TRASH).map(d => join(TRASH, d)) : []
-  if (left.length > 0) spawn('rm', ['-rf', ...left], { detached: true, stdio: 'ignore' }).unref()
+  // 읽기 전용 폴더 안의 것은 권한을 더한 뒤에 지워진다
+  if (left.length > 0) spawn('sh', ['-c', 'rm -rf "$@" || { chmod -R u+w "$@"; rm -rf "$@"; }', 'sh', ...left], { detached: true, stdio: 'ignore' }).unref()
 }
 
 // 사본을 지우는 동안 고친 파일을 두는 곳
@@ -59,6 +61,8 @@ function originalHash(slot: Slot, path: string): string | null {
  */
 export async function discardCopy(name: string): Promise<void> {
   const slot = loadSlot(name)
+  // 기다리는 동안 고친 파일까지 보관하도록 먼저 기다린다
+  await waitReaders(name)
   const edits = await copyEdits(slot)
   rmSync(savedDir(name), { recursive: true, force: true })
   await copyFiles(edits, slot.project, savedDir(name))
@@ -66,7 +70,7 @@ export async function discardCopy(name: string): Promise<void> {
   // 보관하는 사이 삭제 방지를 켰을 수 있다. 여기부터 옮길 때까지는 끊기지 않는다
   assertRemovable(name)
   writeAtomic(savedFile(name), JSON.stringify(edits.map((path): Saved => ({ path, original: changed(path) ? 'changed' : originalHash(slot, path) }))))
-  updateSlot(name, { created: false, lastStartMs: undefined })
+  updateSlot(name, { created: false, imported: undefined, lastStartMs: undefined })
   moveToTrash(slot.project)
   writeFileSync(slot.project, `쓰지 않아 지운 사본. 다시 만들기: unity-rt open ${name}\n고친 파일은 그대로 다시 들어감\n`)
 }
@@ -80,8 +84,9 @@ export async function discardCopy(name: string): Promise<void> {
  * - 반환값: 다시 넣은 파일, 사본 안에 남은 심볼릭 링크
  */
 export async function makeCopy(name: string): Promise<{ restored: string[], links: string[] }> {
-  const slot = loadSlot(name), saved = readSaved(name)
-  const links = await createCopy(slot)
+  const slot = loadSlot(name), saved = readSaved(name), library = await findLibrary(slot)
+  let links: string[]
+  try { links = await createCopy(slot, library) } finally { library?.done() }
   const blocked = (path: string) => notFolderAbove(slot.project, path) || lstatSync(join(slot.project, path), { throwIfNoEntry: false })?.isDirectory()
   const missing = saved.filter(s => blocked(s.path) || originalHash(slot, s.path) !== s.original).map(s => s.path)
   const restored = saved.map(s => s.path).filter(p => !missing.includes(p))
@@ -90,7 +95,7 @@ export async function makeCopy(name: string): Promise<{ restored: string[], link
   const backup = await backupFiles(name, missing, savedDir(name))
   // 아직 AI 에게 알리지 않은 것이 있으면 합친다. 사용자가 화면에서만 켜고 끄면 여러 번 쌓일 수 있다
   const { paths = [], backups = [] } = slot.leftOut ?? {}
-  updateSlot(name, { created: true, ...backup ? { leftOut: { paths: [...new Set([...paths, ...missing])], backups: [...backups, backup] } } : {} })
+  updateSlot(name, { created: true, imported: undefined, ...backup ? { leftOut: { paths: [...new Set([...paths, ...missing])], backups: [...backups, backup] } } : {} })
   clearSaved(name)
   return { restored, links }
 }
@@ -122,6 +127,7 @@ export function assertRemovable(name: string): void {
 export async function removeSlot(name: string): Promise<string | undefined> {
   assertRemovable(name)
   const slot = loadSlot(name)
+  await waitReaders(name)
   const backup = slot.created ? await backupFiles(name, await copyEdits(slot), slot.project) : await archiveSaved(name)
   // 0.2.0 은 sync 로 되돌린 파일을 슬롯 폴더 안에 보관했다
   const old = join(slotDir(name), 'edits')

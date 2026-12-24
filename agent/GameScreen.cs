@@ -17,7 +17,7 @@ namespace UnityRt
         delegate void RenderFn(RenderTexture target, int targetDisplay, Vector2 mousePosition, bool gizmos, bool renderIMGUI);
 
         static Type _hostView;
-        static MethodInfo _setMainSize, _setDisplaySize, _focusInstance;
+        static MethodInfo _setWindow, _setMainSize, _setDisplaySize, _focusInstance;
         static FieldInfo _focusInPlay;
         static RenderFn _renderAll;
         static RenderTexture _full;
@@ -32,6 +32,7 @@ namespace UnityRt
         {
             var editor = typeof(EditorWindow).Assembly;
             _hostView = Need(editor.GetType("UnityEditor.HostView"), "HostView");
+            _setWindow = Need(_hostView.GetMethod("SetWindow", Any), "SetWindow");
             _setMainSize = Need(_hostView.GetMethod("SetMainPlayModeViewSize", Any), "SetMainPlayModeViewSize");
             _setDisplaySize = Need(_hostView.GetMethod("SetDisplayViewSize", Any), "SetDisplayViewSize");
             var focus = Need(editor.GetType("UnityEditor.WindowFocusState"), "WindowFocusState");
@@ -51,6 +52,7 @@ namespace UnityRt
         /// [게임 해상도 지정]
         /// - Screen 은 다음 프레임부터 바뀌고 Play 시작 뒤에도 유지된다
         /// - 두 함수를 다 불러야 한다. 앞의 것만 부르면 Screen 만 바뀌고 Canvas, Camera 는 그대로다 (실측)
+        /// - 빈 창에 붙이는 과정(SetWindow)이 없으면 옛 엔진에서는 바뀌지 않고 640x480 그대로다 (2022.3 실측. 6000.3 부터는 없어도 된다)
         /// </summary>
         public static void SetSize(Vector2Int size)
         {
@@ -58,6 +60,7 @@ namespace UnityRt
             view.hideFlags = HideFlags.HideAndDontSave;
             try
             {
+                _setWindow.Invoke(view, new object[] { null });
                 var v = new Vector2(size.x, size.y);
                 _setMainSize.Invoke(view, new object[] { v });
                 _setDisplaySize.Invoke(view, new object[] { 0, v });
@@ -68,7 +71,7 @@ namespace UnityRt
 
         /// <summary>
         /// [재개할 때 Game 창이 생기지 않게 막기]
-        /// - 일시정지를 풀 때 이 값이 false 면 Unity 가 Game 창을 만들어 사용자 화면에 띄운다. 일시정지 중 매 Tick 부른다
+        /// - isPaused 를 false 로 정할 때 이 값이 false 면 Unity 가 Game 창을 만들어 사용자 화면에 띄운다. 멈춰 있지 않았어도 그렇다 (실측). 게임 중 매 Tick 부른다
         /// </summary>
         public static void PreventGameWindow()
         {

@@ -198,7 +198,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
       usualMs: slot.lastStartMs, screen: hadFrame, notice, protected: isProtected(name),
       memo: readMemo(slot),
       canWake: (verdict.phase === 'off' || verdict.phase === 'failed') && !editorAlive && !closing,
-      game: s && { playing: s.isPlaying, paused: s.isPaused, frame: s.frame, cameras: s.cameras, muted: s.muted, screenError: s.screenError, deviceIdError: s.deviceIdError, width: s.width, height: s.height },
+      game: s && { playing: s.isPlaying, paused: s.isPaused, frame: s.frame, cameras: s.cameras, speed: s.speed, errors: s.errors, muted: s.muted, screenError: s.screenError, deviceIdError: s.deviceIdError, width: s.width, height: s.height },
       recent: summarize(recent, running, 12),
     }
   }

@@ -1,18 +1,18 @@
 // 사본을 지우고 다시 만들 때 고친 파일이 남고 원본이 그대로인지. Unity 없이 가짜 프로젝트로 시험한다
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { after, test } from 'node:test'
 
 const home = mkdtempSync(join(tmpdir(), 'unity-rt-tidy-'))
 process.env.UNITY_RT_HOME = join(home, '도구')
-const { oldEditor, stopReason } = await import('../src/life.ts')
-const { writeMemo } = await import('../src/memo.ts')
+const { chooseSlot, markBusy, oldEditor, stopReason } = await import('../src/life.ts')
+const { readMemo, writeMemo } = await import('../src/memo.ts')
 const { currentProcess } = await import('../src/sys.ts')
 const { assertSource, copyEdits, EDITS, editsHint, loadSlot, isStale, registerSlot, setProtected, setStale, slotDir, slotExists, slotsToReuse, syncSlot, tryLockSlot } = await import('../src/slot.ts')
-const { discardCopy, editedRecently, makeCopy, removeSlot, tidy } = await import('../src/tidy.ts')
+const { discardCopy, editedRecently, emptyTrash, makeCopy, removeSlot, tidy } = await import('../src/tidy.ts')
 after(() => rmSync(home, { recursive: true, force: true }))
 
 const write = (file: string, text: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text) }
@@ -21,7 +21,7 @@ const later = () => new Promise(r => setTimeout(r, 20))
 const FILES = {
   'Assets/A.cs': 'a', 'Assets/A.cs.meta': 'guid: a', 'Assets/한글 폴더/나 [1].cs': 'b',
   'Packages/manifest.json': '{"dependencies":{"com.unity.pipeline":"1.1.0"}}', 'Packages/packages-lock.json': '{}',
-  'ProjectSettings/ProjectVersion.txt': 'v', 'ProjectSettings/ProjectSettings.asset': '  companyName: 회사\n  productName: 게임\n',
+  'ProjectSettings/ProjectVersion.txt': 'm_EditorVersion: 6000.3.15f1\n', 'ProjectSettings/ProjectSettings.asset': '  companyName: 회사\n  productName: 게임\n',
 }
 
 /** 원본과, 그 원본을 방금 복사한 슬롯을 만든다 */
@@ -268,6 +268,24 @@ test('슬롯이 지워진 뒤 옛 사본 경로에 쓴 파일은 새로 열 때 
   assert.equal(read(join(EDITS, '옛 경로', readdirSync(join(EDITS, '옛 경로')).at(-1)!, 'Assets/New.cs')), '새로 씀')
 })
 
+test('원본에 제품 이름이 없으면 사본마다 다른 폴더 이름을 쓴다', { skip: !existsSync('/Applications/Unity/Hub/Editor') }, async () => {
+  const { source } = await fake('제품')
+  const version = readdirSync('/Applications/Unity/Hub/Editor').find(v => v.startsWith('6000.'))!
+  write(join(source, 'ProjectSettings/ProjectVersion.txt'), `m_EditorVersion: ${version}\n`)
+  await registerSlot(source, '제품 있음')
+  rmSync(join(source, 'ProjectSettings/ProjectSettings.asset'))
+  // Unity 가 폴더 이름을 제품 이름으로 쓰고, PlayerPrefs 가 제품 이름으로 나뉜다
+  for (const n of ['제품 없음', '제품 없음 2']) await registerSlot(source, n)
+  assert.deepEqual(['제품 있음', '제품 없음', '제품 없음 2'].map(n => basename(loadSlot(n).project)), ['project', 'project (unity-rt 제품 없음)', 'project (unity-rt 제품 없음 2)'])
+  await makeCopy('제품 없음')
+  for (const text of ['시험용 계정', '']) { writeMemo(loadSlot('제품 없음'), text); assert.equal(readMemo(loadSlot('제품 없음'))?.text ?? '', text) }
+  assert.equal(existsSync(join(loadSlot('제품 없음').project, 'ProjectSettings/ProjectSettings.asset')), false)
+  // 원본을 Unity 로 연 뒤에 반영하면 원본의 설정을 따른다
+  write(join(source, 'ProjectSettings/ProjectSettings.asset'), '  companyName: 회사\n  productName: 게임\n')
+  await syncSlot(loadSlot('제품 없음'), false)
+  assert.match(read(join(loadSlot('제품 없음').project, 'ProjectSettings/ProjectSettings.asset')), /productName: 게임 \(unity-rt 제품 없음\)/)
+})
+
 test('Unity 는 20분, 사본은 2시간 뒤에 정리한다', async () => {
   await fake('타이밍')
   const used = (min: number) => { const f = join(slotDir('타이밍'), 'used'), t = Date.now() / 1000 - min * 60; write(f, ''); utimesSync(f, t, t) }
@@ -482,6 +500,64 @@ test('읽기 전용 프로젝트도 사본을 만들고 반영한다', async () 
   assert.equal(read(join(project, 'Assets/A.cs')), '새 코드')
 })
 
+test('원본의 폴더까지 읽기 전용이어도 사본에는 쓰고 지울 수 있다', async () => {
+  const folders = ['Assets/잠긴 폴더/안', 'Assets/잠긴 폴더', 'Assets', 'Packages', 'ProjectSettings']
+  const lock = (source: string, mode: number) => { for (const f of mode & 0o200 ? folders.toReversed() : folders) chmodSync(join(source, f), mode) }
+  const { source, project } = await fake('잠긴 원본', source => { write(join(source, 'Assets/잠긴 폴더/안/C.cs'), 'c'); lock(source, 0o555) })
+  const writable = () => { for (const f of folders) { write(join(project, f, '새 파일.meta'), 'x'); rmSync(join(project, f, '새 파일.meta')) } }
+  try {
+    writable()
+    lock(source, 0o755)
+    write(join(source, 'Assets/잠긴 폴더/안/C.cs'), '새 코드')
+    write(join(source, 'Assets/잠긴 폴더/새 폴더/D.cs'), 'd')
+    chmodSync(join(source, 'Assets/잠긴 폴더/새 폴더'), 0o555)
+    lock(source, 0o555)
+    assert.deepEqual((await syncSlot(loadSlot('잠긴 원본'), false)).changed.sort(), ['Assets/잠긴 폴더/새 폴더/D.cs', 'Assets/잠긴 폴더/안/C.cs'])
+    // 반영하면 권한까지 원본을 따라간다. 폴더는 다시 쓸 수 있어야 한다
+    writable()
+    write(join(project, 'Assets/잠긴 폴더/새 폴더/D.cs.meta'), 'x')
+    assert.deepEqual((await syncSlot(loadSlot('잠긴 원본'), false)).touched, [])
+    await removeSlot('잠긴 원본')
+    for (const d of readdirSync(join(process.env.UNITY_RT_HOME!, 'trash'))) rmSync(join(process.env.UNITY_RT_HOME!, 'trash', d), { recursive: true })
+  } finally { chmodSync(join(source, 'Assets/잠긴 폴더/새 폴더'), 0o755); lock(source, 0o755) }
+})
+
+// 0.4.2 까지는 원본에서 읽기 전용인 폴더를 사본에도 그대로 만들었다
+test('읽기 전용 폴더가 남아 있는 옛 사본에도 반영하고 지울 수 있다', async () => {
+  const { source, project } = await fake('옛 사본', source => { for (const f of ['묶음/안/D.cs', '잠긴 폴더/E.cs']) write(join(source, 'Assets', f), 'd') })
+  for (const f of ['Assets/묶음/안', 'Assets/묶음', 'Assets/잠긴 폴더']) chmodSync(join(project, f), 0o555)
+  rmSync(join(source, 'Assets/묶음'), { recursive: true })
+  // 권한과 상관없는 파일은 처음에 옮겨진다. 두 번에 나눠 옮겨도 모두 한 번씩 나와야 한다
+  for (const f of ['Assets/A.cs', 'Assets/잠긴 폴더/E.cs']) write(join(source, f), '바뀜')
+  assert.deepEqual((await syncSlot(loadSlot('옛 사본'), false)).changed.sort(), ['Assets/A.cs', 'Assets/묶음/안/D.cs', 'Assets/잠긴 폴더/E.cs'])
+  for (const f of ['Assets/A.cs', 'Assets/잠긴 폴더/E.cs']) assert.equal(read(join(project, f)), '바뀜')
+  assert.equal(existsSync(join(project, 'Assets/묶음')), false)
+
+  // 링크가 가리키는 바깥 폴더의 권한은 바꾸지 않는다
+  const outside = mkdtempSync(join(tmpdir(), 'unity-rt-밖-'))
+  chmodSync(outside, 0o555)
+  mkdirSync(join(project, 'Library/잠김'), { recursive: true })
+  symlinkSync(outside, join(project, 'Library/잠김/링크'))
+  write(join(project, 'Library/잠김/파일'), 'x')
+  chmodSync(join(project, 'Library/잠김'), 0o555)
+  await removeSlot('옛 사본')
+  emptyTrash()
+  const trash = join(process.env.UNITY_RT_HOME!, 'trash')
+  for (let i = 0; i < 200 && readdirSync(trash).length > 0; i++) await later()
+  assert.deepEqual(readdirSync(trash), [])
+  assert.equal(statSync(outside).mode & 0o777, 0o555)
+  rmdirSync(outside)
+})
+
+test('이름이 공백으로 시작하는 폴더와 파일도 반영한다', async () => {
+  const { source, project } = await fake('공백')
+  write(join(source, 'Assets/ 앞 공백/ a.cs'), 'a')
+  assert.deepEqual((await syncSlot(loadSlot('공백'), false)).changed, ['Assets/ 앞 공백/ a.cs'])
+  rmSync(join(source, 'Assets/ 앞 공백'), { recursive: true })
+  assert.deepEqual((await syncSlot(loadSlot('공백'), false)).changed, ['Assets/ 앞 공백/ a.cs'])
+  assert.equal(existsSync(join(project, 'Assets/ 앞 공백')), false)
+})
+
 test('상위 폴더를 가리키는 링크가 여러 개여도 끝난다', { timeout: 20_000 }, async () => {
   const { source, project } = await fake('순환', source => {
     mkdirSync(join(source, 'Packages/도구/Tools~'), { recursive: true })
@@ -518,6 +594,48 @@ test('다른 세션이 이전 버전으로 켠 사본은 쓰는 세션으로 등
   await assert.rejects(oldEditor(as('0.3.0')), /다른 세션이 쓰는 중/)
   assert.equal(await oldEditor(as('99.0.0')), false)
   editor.kill()
+})
+
+test('잘못 쓴 옵션은 Unity 를 켜기 전에 알린다', async () => {
+  const { source } = await fake('옵션')
+  const wrong: [string[], RegExp][] = [
+    [['tap', '옵션', '시작', '--pause'], /--until 과 같이 쓴다/],
+    [['key', '옵션', 'Space', '--speed', '8'], /--until 과 같이 쓴다/],
+    [['play', '옵션', '--speed', 'max'], /--until 과 같이 쓴다.*unity-rt speed 8/],
+    [['wait', '옵션', 'true', '--speed', '0'], /배속은/], [['speed', '옵션', '빠르게'], /배속은/], [['speed', '옵션', '-2'], /배속은/],
+    [['tap', '옵션', '시작', '--hold', '0'], /0 보다 큰 초/], [['tap', '옵션', '시작', '--timeout', '십'], /0 보다 큰 초/],
+    [['drag', '옵션', '시작'], /인자가 부족함/], [['step', '옵션', '0'], /1 에서 1000/], [['size', '옵션', '크게'], /1080x1920/],
+    [['eval', '옵션', '--file', join(home, '없음.cs')], /파일 없음/], [['screenshot', '옵션', 'a.jpg'], /\.png/],
+    [['logs', '옵션', '--level', 'info'], /log, warn, error/], [['logs', '옵션', '--grep', '['], /Invalid regular expression/],
+    [['click', '옵션', '시작'], /대신: unity-rt tap/], [['open', source, '--new', '--name', '둘'], /--name 과 같이 쓰지 않는다/],
+  ]
+  for (const [args, message] of wrong) {
+    const { ok, text } = rt(...args)
+    assert.equal(ok, false, args.join(' '))
+    assert.match(text, message)
+  }
+})
+
+test('따로 열 때는 누가 쓰거나 켜져 있는 사본을 고르지 않는다', async () => {
+  const source = realpathSync.native((await fake('따로')).source), me = await currentProcess()
+  const own = (name: string) => write(join(slotDir(name), 'owners', String(me.pid)), String(me.started))
+  assert.equal(await chooseSlot(source, true), '따로')
+  own('따로')
+  assert.equal(await chooseSlot(source, true), '따로-2')
+  // 만들어 둔 것이 비어 있으면 그것을 쓴다
+  const project = join(slotDir('따로-2'), 'project'), second = { name: '따로-2', source, project, editorVersion: 'v', created: true }
+  write(join(slotDir('따로-2'), 'slot.json'), JSON.stringify(second))
+  assert.equal(await chooseSlot(source, true), '따로-2')
+  // 터미널에서 연 것은 쓰는 세션이 기록되지 않는다. 여는 중인지와 켜져 있는지로 안다
+  const opening = await markBusy('따로-2')
+  assert.equal(await chooseSlot(source, true), '따로-3')
+  opening()
+  assert.equal(await chooseSlot(source, true), '따로-2')
+  const editor = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', project], { stdio: 'ignore' })
+  try {
+    write(join(slotDir('따로-2'), 'slot.json'), JSON.stringify({ ...second, editorPid: editor.pid }))
+    assert.equal(await chooseSlot(source, true), '따로-3')
+  } finally { editor.kill() }
 })
 
 test('빈 이름으로 지우면 실패하고 아무것도 지우지 않는다', async () => {

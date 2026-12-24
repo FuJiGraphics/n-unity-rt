@@ -10,10 +10,10 @@ import { checkName, parseRsync } from '../src/slot.ts'
 import { run } from '../src/sys.ts'
 import { splitFrames } from '../src/view.ts'
 
-test('rsync 출력에서 바뀐 파일과 지운 파일만 뽑는다', () => {
-  const text = ['>f.st.... Scripts/A.cs', '>f+++++++ 한글 폴더/새 파일.cs', '.d..t.... Scripts/', '.f...p.... Scripts/B.cs', 'cd+++++++ New/', '*deleting Old.cs', '*deleting OldDir/', 'cannot delete non-empty directory: X', ''].join('\n')
+test('rsync 출력에서 바뀐 파일, 권한만 바뀐 파일, 지운 파일을 뽑는다', () => {
+  const text = ['>f.st.... Scripts/A.cs', '>f+++++++ 한글 폴더/새 파일.cs', '.d..t.... Scripts/', '.f...p.... Scripts/B.cs', '.f..t.... Scripts/C.cs', 'cd+++++++ New/', '*deleting Old.cs', '*deleting OldDir/', 'cannot delete non-empty directory: X', ''].join('\n')
   assert.deepEqual(parseRsync(text), [
-    { path: 'Scripts/A.cs', kind: 'copy' }, { path: '한글 폴더/새 파일.cs', kind: 'copy' }, { path: 'Old.cs', kind: 'delete' }])
+    { path: 'Scripts/A.cs', kind: 'copy' }, { path: '한글 폴더/새 파일.cs', kind: 'copy' }, { path: 'Scripts/B.cs', kind: 'copy' }, { path: 'Old.cs', kind: 'delete' }])
 })
 
 test('자모가 분리된 한글 이름은 입력한 이름과 같게 본다', () => {
@@ -28,6 +28,31 @@ test('macOS 기본 rsync 로 한글 파일 이름을 그대로 얻는다', async
   const r = await run('rsync', ['-rlpt', '-8', '--itemize-changes', `${dir}/원본/`, `${dir}/사본/`])
   rmSync(dir, { recursive: true })
   assert.deepEqual(parseRsync(r.stdout), [{ path: '스크립트/플레이어 [1].cs', kind: 'copy' }])
+})
+
+test('PATH 앞에 다른 rsync 와 cp 가 있어도 macOS 의 것을 쓴다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'unity-rt-test-'))
+  for (const d of ['bin', 'a', 'b']) mkdirSync(join(dir, d))
+  for (const c of ['rsync', 'cp']) writeFileSync(join(dir, 'bin', c), '#!/bin/sh\nexit 9\n', { mode: 0o755 })
+  writeFileSync(join(dir, 'a/x.cs'), '')
+  const code = `import { run } from ${JSON.stringify(join(import.meta.dirname, '../src/sys.ts'))}
+    const [d] = process.argv.slice(1)
+    const r = [await run('rsync', ['-r', d + '/a/', d + '/b/']), await run('cp', ['-c', d + '/a/x.cs', d + '/b/y.cs'])]
+    console.log(r.map(x => x.code + x.stderr).join())`
+  const r = await run(process.execPath, ['--input-type=module', '-e', code, dir], { env: { ...process.env, PATH: `${dir}/bin:${process.env.PATH}` } })
+  rmSync(dir, { recursive: true })
+  assert.equal(r.stdout, '0,0\n', r.stderr)
+})
+
+test('지원하지 않는 Node 버전이면 실행하지 않고 알린다', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'unity-rt-test-'))
+  const start = (version: string) => {
+    writeFileSync(join(dir, 'node'), `#!/bin/sh\n[ "$1" = --version ] && { echo ${version}; exit; }\necho "실행함 $2 $3"\n`, { mode: 0o755 })
+    return run(join(import.meta.dirname, '../bin/unity-rt'), ['tap', '구매 확인'], { env: { ...process.env, PATH: `${dir}:/usr/bin:/bin` } })
+  }
+  for (const v of ['v18.20.4', 'v22.9.0', 'v22.17.1']) assert.match((await start(v)).stderr, /22\.18 이상이 필요/, v)
+  for (const v of ['v22.18.0', 'v23.0.0', 'v26.3.0']) assert.equal((await start(v)).stdout, '실행함 tap 구매 확인\n', v)
+  rmSync(dir, { recursive: true })
 })
 
 test('이어진 같은 작업은 횟수로 묶고 실패는 따로 둔다', () => {

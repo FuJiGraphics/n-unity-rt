@@ -4,51 +4,56 @@
 //   1. 20분 동안 쓰지 않거나, 슬롯을 쓴 AI 세션이 모두 끝남: 에디터를 끈다. 뷰어는 남아 꺼진 이유와 다시 켜기를 보여 준다
 //   2. 마지막으로 쓰고 2시간이 지남: 남겨 둘 사본이 아니면 지운다 (copyLife, tidy.ts). 쓰던 세션도 끝났으면 뷰어도 끝난다
 // - 뷰어가 비정상 종료되면 에디터 안 에이전트가 요청이 끊긴 것을 보고 에디터를 스스로 끈다 (agent/RtAgent.cs)
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { askAgent } from './agent.ts'
-import { isNewer, VERSION } from './files.ts'
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { askAgent, isCalm } from './agent.ts'
+import { isNewer, readIfExists, VERSION } from './files.ts'
 import { begin } from './recent.ts'
-import { editorExitReason, isProtected, lastUsed, launchEditor, loadSlot, lockSlot, markUsed, pipelineReady, type Slot, slotDir, slotsToReuse, stopEditor, stopHelpers, updateSlot, verifySlotPorts } from './slot.ts'
+import { baseName, editorExitReason, isProtected, lastUsed, launchEditor, loadSlot, lockSlot, markUsed, pipelineReady, sameSource, type Slot, slotDir, slotExists, slotNames, slotsToReuse, stopEditor, stopHelpers, updateSlot, verifySlotPorts } from './slot.ts'
 import { currentProcess, findSession, isAlive, isSameProcess, type ProcessId, run, sleep } from './sys.ts'
 import { makeCopy, tidyInBackground } from './tidy.ts'
 import { spawnViewer, viewerInfo } from './view.ts'
+import { isLinkedWorktree } from './worktree.ts'
 
 const IDLE_MIN = Number(process.env.UNITY_RT_IDLE_MIN ?? 20)
 if (!(IDLE_MIN > 0)) throw new Error(`UNITY_RT_IDLE_MIN 은 0 보다 큰 분 단위 숫자여야 함: ${process.env.UNITY_RT_IDLE_MIN}`)
 export const IDLE_MS = IDLE_MIN * 60_000
 // 두 번째부터의 사본은 잠시 쉬었다 이어 할 때는 남아 있고, 하루 작업이 끝난 뒤에는 남지 않을 만큼만 둔다
 export const COPY_MS = Number(process.env.UNITY_RT_COPY_MIN ?? 120) * 60_000
-// 다음에 열 때 쓸 사본. 새로 만들면 큰 프로젝트에서 몇 분이 걸린다 (실측: 남아 있으면 25초, 새로 만들면 103초부터)
+// 다음에 열 때 쓸 사본. 새로 만들면 큰 프로젝트에서 몇 분이 걸린다 (실측: 남아 있으면 20초, 새로 만들면 80초부터)
 const NEXT_COPY_MS = 14 * 24 * 3600_000
 // 앱을 다시 시작하면 같은 대화라도 세션 프로세스가 바뀐다. 이 시간 안에 다시 쓰면 이어진다
 export const OWNER_GRACE_MS = Number(process.env.UNITY_RT_GRACE_SEC ?? 180) * 1000
 
-// ---------------- 프로세스 기록 (owners, busy) ----------------
+// ---------------- 프로세스 기록 (owners, busy, readers) ----------------
 
-function procDir(name: string, kind: 'owners' | 'busy'): string {
+type ProcKind = 'owners' | 'busy' | 'readers'
+
+function procDir(name: string, kind: ProcKind): string {
   return join(slotDir(name), kind)
 }
 
 // 파일 이름은 pid, 내용은 시작 시각. pid 가 재사용되면 같은 파일을 덮어쓴다 (이전 프로세스는 이미 끝났으므로)
-function writeProc(name: string, kind: 'owners' | 'busy', p: ProcessId): string {
+function writeProc(name: string, kind: ProcKind, p: ProcessId): string {
   mkdirSync(procDir(name, kind), { recursive: true })
   const file = join(procDir(name, kind), String(p.pid))
   writeFileSync(file, String(p.started))
   return file
 }
 
-function readProcs(name: string, kind: 'owners' | 'busy'): Array<ProcessId & { file: string }> {
+function readProcs(name: string, kind: ProcKind): Array<ProcessId & { file: string }> {
   const dir = procDir(name, kind)
   if (!existsSync(dir)) return []
-  return readdirSync(dir).map(f => {
-    const text = readFileSync(join(dir, f), 'utf8')
+  return readdirSync(dir).flatMap(f => {
+    const text = readIfExists(join(dir, f))
+    // 목록을 읽은 뒤에 그 명령이 끝나 표시를 지웠다
+    if (text === undefined) return []
     // 0.1.7 이하는 ps 의 현지 시각 문자열을 썼다
     return { pid: Number(f), started: /^\d+$/.test(text) ? Number(text) : Date.parse(text), file: join(dir, f) }
   })
 }
 
-async function alive(name: string, kind: 'owners' | 'busy'): Promise<Array<ProcessId & { file: string }>> {
+async function alive(name: string, kind: ProcKind): Promise<Array<ProcessId & { file: string }>> {
   const all = readProcs(name, kind)
   const same = await Promise.all(all.map(isSameProcess))
   return all.filter((_, i) => same[i])
@@ -103,6 +108,21 @@ export async function markBusy(name: string): Promise<() => void> {
 
 export async function isBusy(name: string): Promise<boolean> {
   return (await alive(name, 'busy')).length > 0
+}
+
+/**
+ * [읽는 중 표시]
+ * - 이 사본의 Library 로 다른 사본을 만드는 동안 지워지거나 바뀌지 않게 한다. 이 사본의 잠금 안에서 부른다
+ * - 반환값: 표시 해제 함수
+ */
+export async function markReading(name: string): Promise<() => void> {
+  const file = writeProc(name, 'readers', await currentProcess())
+  return () => rmSync(file, { force: true })
+}
+
+// 사본을 지우거나, 원본을 반영하거나, Unity 를 켜기 전에 잠금 안에서 부른다. 잠금이 있는 동안에는 새로 읽기 시작하지 못한다
+export async function waitReaders(name: string): Promise<void> {
+  while ((await alive(name, 'readers')).length > 0) await sleep(200)
 }
 
 // ---------------- 켜기 ----------------
@@ -173,11 +193,11 @@ async function openEditor(name: string, already: boolean, log: (s: string) => vo
       if (links.length > 0) log(`[rt] 주의: 심볼릭 링크라 원본과 같은 파일이므로 사본에서도 고치면 안 됨: ${links.slice(0, 10).join(', ')}`)
       slot = step('Unity 여는 중')
     }
-    if (!already) slot = await launchEditor(slot, VERSION)
+    if (!already) { await waitReaders(name); slot = await launchEditor(slot, VERSION) }
     await waitReady(slot)
     await verifySlotPorts(slot)
     await stopHelpers(slot)
-    updateSlot(name, { starting: undefined, ...(already || copied ? {} : { lastStartMs: Date.now() - at }) })
+    updateSlot(name, { starting: undefined, imported: true, ...(already || copied ? {} : { lastStartMs: Date.now() - at }) })
     markUsed(name)
     log(`[rt] 준비됨 (${Math.round((Date.now() - at) / 1000)}초)`)
     end()
@@ -209,7 +229,7 @@ async function waitReady(slot: Slot): Promise<void> {
     }
     const r = await askAgent(slot)
     // 첫 임포트 중에는 컴파일과 리로드가 이어진다. 두 번 연속 한가해야 끝난 것으로 본다
-    calm = r.kind === 'ok' && !r.state.isCompiling && !r.state.isUpdating && r.state.tickAgeMs < 1000 ? calm + 1 : 0
+    calm = r.kind === 'ok' && isCalm(r.state) ? calm + 1 : 0
     const pipeline = calm >= 2 || r.kind === 'refused' ? await pipelineReady(slot) : false
     if (calm >= 2 && (pipeline || (r.kind === 'ok' && r.state.compileFailed))) return
     if (calm < 2 && !pipeline) halfAt = 0
@@ -297,17 +317,6 @@ export function copyLife(slot: Slot): number {
   return slotsToReuse(realpathSync.native(slot.source)).find(n => loadSlot(n).created) === slot.name ? NEXT_COPY_MS : COPY_MS
 }
 
-/**
- * [git worktree add 로 만든 폴더인지]
- * - 그런 폴더의 .git 은 폴더가 아니라 원래 저장소의 worktrees 폴더를 가리키는 파일이다. submodule 도 파일이지만 modules 를 가리킨다
- * - Unity 프로젝트가 저장소의 하위 폴더일 수 있어 위로 올라가며 찾는다
- */
-function isLinkedWorktree(dir: string): boolean {
-  const git = join(dir, '.git')
-  if (existsSync(git)) return statSync(git).isFile() && /^gitdir: .*\/worktrees\/[^/]+\s*$/.test(readFileSync(git, 'utf8'))
-  return dirname(dir) !== dir && isLinkedWorktree(dirname(dir))
-}
-
 export function copyExpired(slot: Slot): boolean {
   return Date.now() - lastUsed(slot.name) > copyLife(slot)
 }
@@ -318,4 +327,19 @@ export function copyExpired(slot: Slot): boolean {
  */
 export async function ownersGone(name: string): Promise<boolean> {
   return readProcs(name, 'owners').length > 0 && (await liveOwners(name)).length === 0
+}
+
+/**
+ * [open 이 쓸 슬롯]
+ * - 이 세션이 쓰던 슬롯, 비어 있는 슬롯(slotsToReuse) 순. 모두 다른 세션이 쓰는 중이면 기본 이름이나 번호로 새로 만든다
+ * - separate: 이 세션이 쓰는 것과 켜져 있는 것도 쓰는 중으로 본다. 한 세션의 서브에이전트들은 구분되지 않아, 따로 열겠다고 알려 줘야 한다
+ */
+export async function chooseSlot(source: string, separate: boolean): Promise<string> {
+  const me = await findSession(), base = baseName(source)
+  const same = slotNames().filter(n => sameSource(loadSlot(n), source)).sort((a, b) => lastUsed(b) - lastUsed(a))
+  for (const n of same) if (!separate && me && (await liveOwners(n)).some(o => o.pid === me.pid)) return n
+  const inUse = async (slot: Slot) => (await liveOwners(slot.name)).length > 0 || await isBusy(slot.name) || await isOpening(slot) || await isAlive(slot.editorPid, slot.project)
+  for (const n of slotsToReuse(source)) if (!await (separate ? inUse(loadSlot(n)) : usedByOthers(n))) return n
+  if (!slotExists(base)) return base
+  for (let i = 2; ; i++) if (!slotExists(`${base}-${i}`)) return `${base}-${i}`
 }

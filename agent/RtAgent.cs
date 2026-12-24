@@ -8,9 +8,12 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Unity.Collections;
@@ -45,7 +48,7 @@ namespace UnityRt
         const double PlayIntervalMs = 1000.0 / 30.0;
         // 에디트 모드, 일시정지 중에도 eval 로 장면이 바뀔 수 있으므로 천천히 다시 그린다
         const double IdleIntervalMs = 500;
-        // 창이 없으면 수직 동기화가 없어 프레임 제한 없이 돈다
+        // 창이 없으면 수직 동기화가 없다. 게임이 목표 프레임을 정하지 않으면 제한 없이 돌며 CPU 를 다 쓰므로 이 값으로 정한다
         const int TargetFrameRate = 60;
         // 뷰어 서버는 최대 2초마다 상태를 묻는다. 이 시간 동안 아무 요청도 없으면 뷰어가 비정상 종료된 것으로 보고 에디터를 끈다
         const double HeartbeatTimeoutMs = 60000;
@@ -65,6 +68,7 @@ namespace UnityRt
         static HttpListener _listener;
         static long _lastRequestTicks;
         static long _lastTickTicks;
+        static bool _sized;
         static volatile string _snapshot;
         static double _lastSnapshotMs;
         static volatile string _activity = "loaded";
@@ -131,9 +135,16 @@ namespace UnityRt
             // 값은 게임 시작, 컴파일 뒤에도 남고 에디터를 끄면 사라진다 (실측). 켤 때 한 번만 꺼야 그 뒤에 켠 소리가 유지된다
             if (!SessionState.GetBool(MutedKey, false)) { SessionState.SetBool(MutedKey, true); EditorUtility.audioMasterMute = true; }
 
+            // 게임이 창을 보고 있는 것으로 알게 한다. 아니면 Input System 이 입력을 버리고, 포커스를 잃으면 멈추는 게임은 진행되지 않는다
+            UnityEditorInternal.InternalEditorUtility.OnGameViewFocus(true);
+
             _lastRequestTicks = _lastTickTicks = Clock.Elapsed.Ticks;
             TakeSnapshot();
             Listen();
+
+            // 보통 방식은 게임을 시작하면서 코드를 다시 불러온다. 첫 장면의 Awake 에서 난 오류부터 센다
+            _countErrors = EditorApplication.isPlayingOrWillChangePlaymode;
+            Application.logMessageReceivedThreaded += CountError;
 
             // eval 은 메모리에서 만든 어셈블리를 불러온다. 파일에서 늦게 불러온 것과 실행 중에 만든 것(IsDynamic)은 eval 이 아니다
             AppDomain.CurrentDomain.AssemblyLoad += (_, e) => { if (!e.LoadedAssembly.IsDynamic && e.LoadedAssembly.Location == "") _touched = true; };
@@ -204,6 +215,9 @@ namespace UnityRt
         {
             EditorApplication.update -= Tick;
             RestorePlayOptions();
+            SetSpeed(1);
+            // 누르는 중이면 뗀다. 에디터가 가진 눌린 상태는 코드를 다시 불러와도 남는다
+            if (Volatile.Read(ref _input) is InputJob job) EndInput(job, Fail("코드를 다시 불러와 입력이 중단됨"));
             CloseListener();
             foreach (var r in Readbacks) { r.Request.WaitForCompletion(); r.Pixels.Dispose(); }
             Readbacks.Clear();
@@ -219,9 +233,18 @@ namespace UnityRt
                 _touched = true;
                 RestorePlayOptions();
             }
-            if (s == PlayModeStateChange.ExitingEditMode) SessionState.SetString(PlayedAtKey, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture));
-            // 게임이 Awake 에서 정한 값은 그대로 둔다
-            if (s == PlayModeStateChange.EnteredPlayMode && Application.targetFrameRate <= 0) Application.targetFrameRate = TargetFrameRate;
+            if (s == PlayModeStateChange.ExitingEditMode)
+            {
+                SessionState.SetString(PlayedAtKey, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture));
+                lock (Errors) { Errors.Clear(); _errorCount = 0; _countErrors = true; }
+                _pressedAt = 0;
+            }
+            if (s == PlayModeStateChange.ExitingPlayMode)
+            {
+                EndWatches();
+                SetSpeed(_baseSpeed = 1);
+            }
+            if (s == PlayModeStateChange.EnteredEditMode) _countErrors = false;
             SetActivity(s.ToString());
         }
 
@@ -271,13 +294,16 @@ namespace UnityRt
 
         static void Tick()
         {
-            double now = Clock.Elapsed.TotalMilliseconds;
+            double now = Clock.Elapsed.TotalMilliseconds, gap = now - TimeSpan.FromTicks(Interlocked.Read(ref _lastTickTicks)).TotalMilliseconds;
             // 컴퓨터가 잠들었다 깬 직후거나 오래 막혔다 풀린 때. 뷰어가 다시 물을 시간을 준다
-            if (now - TimeSpan.FromTicks(Interlocked.Read(ref _lastTickTicks)).TotalMilliseconds > 10000) Interlocked.Exchange(ref _lastRequestTicks, Clock.Elapsed.Ticks);
+            if (gap > 10000) Interlocked.Exchange(ref _lastRequestTicks, Clock.Elapsed.Ticks);
             Interlocked.Exchange(ref _lastTickTicks, Clock.Elapsed.Ticks);
             if (HeartbeatLost(now)) return;
+            // 옛 엔진은 불러오는 도중에 정한 크기를 쓰지 않는다 (2022.3 실측). 한 번 더 정하면 게임을 시작해도 유지된다
+            if (!_sized) { _sized = true; if (_screenError == null) GameScreen.SetSize(GameScreen.Size); }
             if (CompileFailed && CompileErrors.Count == 0) ReadCompileErrors();
             if (DeviceId.Reloading) _deviceIdError = DeviceId.RequestReload();
+            if (EditorApplication.isPlaying && Application.targetFrameRate <= 0) Application.targetFrameRate = TargetFrameRate;
 
             // 캡처보다 먼저: 명령이 바꾼 결과가 같은 Tick 의 화면에 나온다
             while (true)
@@ -287,10 +313,13 @@ namespace UnityRt
                 try { var r = c.Run(); TakeSnapshot(); c.Done.SetResult(r ?? Ok()); }
                 catch (Exception e) { _commandError = e.Message; c.Done.SetResult(Fail(e.Message)); }
             }
-            CheckWatches();
+            StepFrames();
+            CheckWatches(now, gap);
+            KeepSpeed();
+            StepInput();
             if (_resolve != null && _resolve.IsCompleted) { _resolve = null; TakeSnapshot(); }
 
-            if (_screenError == null && EditorApplication.isPaused) GameScreen.PreventGameWindow();
+            if (_screenError == null && EditorApplication.isPlaying) GameScreen.PreventGameWindow();
             if (now - _lastWindowCheckMs > 500) { _lastWindowCheckMs = now; CloseGameViews(); }
             if (now - _lastSnapshotMs >= 50) TakeSnapshot();
 
@@ -341,6 +370,7 @@ namespace UnityRt
                 ",\"frame\":" + Time.frameCount +
                 ",\"scene\":" + Json(SceneManager.GetActiveScene().path) +
                 ",\"cameras\":" + Camera.allCamerasCount +
+                ",\"speed\":" + _speed.ToString(CultureInfo.InvariantCulture) +
                 ",\"muted\":" + Json(EditorUtility.audioMasterMute) +
                 ",\"width\":" + GameScreen.Size.x +
                 ",\"height\":" + GameScreen.Size.y +
@@ -354,6 +384,7 @@ namespace UnityRt
             return "{" + _snapshot +
                 ",\"tickAgeMs\":" + AgeMs(ref _lastTickTicks) +
                 ",\"activityAgeMs\":" + AgeMs(ref _activityTicks) +
+                ",\"errors\":" + _errorCount +
                 ",\"commandError\":" + Json(_commandError) +
                 ",\"shownFrame\":" + _shownFrame +
                 ",\"streams\":" + Volatile.Read(ref _streamClients) + "}";
@@ -384,11 +415,12 @@ namespace UnityRt
 
         static readonly Type GameViewType = typeof(EditorWindow).Assembly.GetType("UnityEditor.GameView");
 
-        // PreventGameWindow 로 막지 못한 경로(eval 이 직접 창을 여는 경우 등)로 생긴 Game 창을 닫는다
+        // PreventGameWindow 로 막지 못한 경로(eval 이 직접 창을 여는 경우 등)로 생긴 Game 창을 닫는다. 닫은 뒤에도 게임 해상도가 그 창의 크기로 남아 다시 정한다
         static void CloseGameViews()
         {
-            if (GameViewType == null) return;
-            foreach (var o in Resources.FindObjectsOfTypeAll(GameViewType)) ((EditorWindow)o).Close();
+            var views = GameViewType == null ? new UnityEngine.Object[0] : Resources.FindObjectsOfTypeAll(GameViewType);
+            foreach (var o in views) ((EditorWindow)o).Close();
+            if (views.Length > 0 && _screenError == null) GameScreen.SetSize(GameScreen.Size);
         }
 
         // ---------------- 조건 대기 ----------------
@@ -397,7 +429,12 @@ namespace UnityRt
         {
             public Func<bool> Condition;
             public bool Pause;
-            public string Result; // null 이면 대기 중
+            // 게임 실행 중에 등록했는지. 게임을 시작하지 않고 eval 로 부른 비동기 함수를 기다릴 때도 있다
+            public bool InPlay;
+            // 기다리는 동안만 쓰는 배속 (WatchSpeed)
+            public float? Speed;
+            public float StartTime;
+            public volatile string Result; // null 이면 대기 중
             public long AskedTicks; // 마지막으로 결과를 물어본 시각
         }
 
@@ -405,33 +442,278 @@ namespace UnityRt
 
         /// <summary>
         /// [조건 대기 등록]
-        /// - rt wait 가 eval 로 부른다. 매 Tick 검사하고, 참이 되면 그 자리에서 멈출 수 있다
+        /// - rt wait 가 eval 로 부른다. 바로 한 번, 그 뒤 매 프레임 검사하고, 참이 되면 그 자리에서 멈출 수 있다
         /// - 도메인 리로드(컴파일, Play 시작)로 사라진다. rt 는 instance 가 바뀐 것으로 알아챈다
-        /// - 반환값: "<instance>/<id>"
+        /// - mustChange: 이미 참이면 등록하지 않는다. 누른 결과를 기다릴 때 쓴다. 0.4.2 의 rt 는 넘기지 않는다 (업데이트하기 전에 시작한 세션)
+        /// - 반환값: "<instance>/<id>". 등록하지 않았으면 id 가 비어 있다
         /// </summary>
-        public static string Watch(Func<bool> condition, bool pause)
+        public static string Watch(Func<bool> condition, bool pause, bool mustChange = false)
         {
+            if (mustChange && condition()) return Instance + "/";
             var id = Guid.NewGuid().ToString("N").Substring(0, 8);
-            Watches[id] = new WatchState { Condition = condition, Pause = pause, AskedTicks = Clock.Elapsed.Ticks };
+            var w = new WatchState { Condition = condition, Pause = pause, InPlay = EditorApplication.isPlaying, StartTime = Time.time, AskedTicks = Clock.Elapsed.Ticks };
+            Check(w);
+            Watches[id] = w;
             return Instance + "/" + id;
         }
 
-        static void CheckWatches()
+        /// <summary>
+        /// [기다리는 동안만 배속]
+        /// - 참이 된 프레임에서 되돌린다. rt 가 알아채고 되돌리면 그사이 수백 프레임이 더 지나간다
+        /// </summary>
+        static string WatchSpeed(string id, float speed)
         {
+            if (!Watches.TryGetValue(id, out var w) || w.Result != null) return null;
+            RequirePlaying();
+            w.Speed = speed;
+            ApplySpeed();
+            return null;
+        }
+
+        static int _checkedFrame = -1;
+        static double _checkedMs;
+
+        /// <summary>
+        /// [조건 검사]
+        /// - 게임 프레임마다 한 번 검사한다. 창 없는 에디터는 60프레임 게임에서 초당 780번 돌아, 그때마다 검사하면 무거운 식 하나가 코어 하나를 다 쓴다 (실측)
+        /// - 프레임이 멈춰 있어도 바뀌는 식이 있어 0.05초마다 검사한다
+        /// </summary>
+        static void CheckWatches(double now, double gap)
+        {
+            bool due = Time.frameCount != _checkedFrame || now - _checkedMs >= 50;
+            if (due) { _checkedFrame = Time.frameCount; _checkedMs = now; }
             foreach (var pair in Watches)
             {
                 var w = pair.Value;
+                // 장면을 불러오느라 멈춰 있던 시간은 빼고 센다. 다음 것을 누르려는 rt 는 게임이 풀릴 때까지 이 조건을 묻지 않는다
+                // 멈춰 있는 동안에도 물은 rt 가 있으면 이미 지금에 가깝다. 앞선 시각으로 만들면 그만큼 늦게 지운다
+                if (gap > 1000) Interlocked.Exchange(ref w.AskedTicks, Math.Min(Clock.Elapsed.Ticks, Interlocked.Read(ref w.AskedTicks) + TimeSpan.FromMilliseconds(gap - 1000).Ticks));
                 // rt 가 중간에 끊겼다. 남겨 두면 나중에 게임이 이유 없이 멈춘다
-                if (Clock.Elapsed.Ticks - Interlocked.Read(ref w.AskedTicks) > TimeSpan.TicksPerSecond * 10) { Watches.TryRemove(pair.Key, out _); continue; }
-                if (w.Result != null) continue;
-                try
-                {
-                    if (!w.Condition()) continue;
-                    if (w.Pause) EditorApplication.isPaused = true;
-                    w.Result = "{\"met\":true,\"frame\":" + Time.frameCount + "}";
-                }
-                catch (Exception e) { w.Result = "{\"met\":false,\"error\":" + Json(e.GetType().Name + ": " + e.Message) + "}"; }
+                if (Clock.Elapsed.Ticks - Interlocked.Read(ref w.AskedTicks) > TimeSpan.TicksPerSecond * 10) Unwatch(pair.Key);
+                else if (due && w.Result == null) Check(w);
             }
+        }
+
+        static void Check(WatchState w)
+        {
+            try
+            {
+                if (!w.Condition()) return;
+                if (w.Pause) EditorApplication.isPaused = true;
+                // 기다리기 시작한 때나, 그 뒤에 누른 때부터 지난 게임 시간
+                w.Result = "{\"met\":true,\"playing\":" + Json(EditorApplication.isPlaying) + ",\"frame\":" + Time.frameCount + ",\"seconds\":" + (Time.time - Mathf.Max(w.StartTime, _pressedAt)).ToString("0.00", CultureInfo.InvariantCulture) + "}";
+            }
+            catch (Exception e) { w.Result = WatchError("조건 검사 중 오류: " + e.GetType().Name + ": " + e.Message); }
+            ApplySpeed();
+        }
+
+        static string WatchError(string message) { return "{\"met\":false,\"error\":" + Json(message) + "}"; }
+
+        /// <summary>
+        /// [게임이 정지될 때 대기 끝내기]
+        /// - 정지하면 오브젝트가 모두 사라져 "적이 하나도 없음" 같은 식이 참이 된다. 그 전에 참이 된 결과는 그대로 둔다
+        /// </summary>
+        static void EndWatches()
+        {
+            foreach (var w in Watches.Values)
+                if (w.InPlay && w.Result == null) w.Result = WatchError("기다리는 동안 게임이 정지됨");
+        }
+
+        static string Unwatch(string id)
+        {
+            Watches.TryRemove(id, out _);
+            ApplySpeed();
+            return null;
+        }
+
+        // ---------------- 배속 ----------------
+
+        const int Unlimited = 1000000;
+        // 1 이면 보통, 0 이면 컴퓨터가 낼 수 있는 만큼. _baseSpeed 는 speed 명령으로 정한 것
+        static float _speed = 1, _baseSpeed = 1;
+        // 게임이 정한 목표 프레임과 배속 때문에 바꿔 둔 목표 프레임
+        static int _gameRate, _speedRate;
+        // 게임이 스스로 고정한 한 프레임의 게임 시간. 0 이면 고정하지 않음
+        static float _gameDelta;
+
+        static void RequirePlaying() { if (!EditorApplication.isPlaying) throw new InvalidOperationException("실행 중이 아님"); }
+
+        // speed 명령. 기다리는 동안만 쓰는 배속보다 우선한다
+        static string BaseSpeed(float speed)
+        {
+            RequirePlaying();
+            _baseSpeed = speed;
+            foreach (var w in Watches.Values) w.Speed = null;
+            ApplySpeed();
+            return null;
+        }
+
+        // 배속을 쓰는 대기가 있으면 그중 가장 빠른 것, 없으면 speed 명령으로 정한 것
+        static void ApplySpeed()
+        {
+            var waiting = Watches.Values.Where(w => w.Result == null && w.Speed != null).Select(w => w.Speed.Value).ToList();
+            SetSpeed(waiting.Count == 0 ? _baseSpeed : waiting.Contains(0) ? 0 : waiting.Max());
+        }
+
+        /// <summary>
+        /// [배속]
+        /// - 한 프레임에 지나는 게임 시간을 게임의 목표 프레임에 맞춰 고정하고, 프레임을 더 자주 돌린다.
+        ///   timeScale 을 올리는 것과 달리 한 프레임의 시간이 길어지지 않아, 물리와 충돌이 보통 속도와 같게 계산된다
+        /// - 실제 시간을 쓰는 것(unscaledTime, WaitForSecondsRealtime, 서버 응답)은 빨라지지 않는다 (실측)
+        /// </summary>
+        static void SetSpeed(float speed)
+        {
+            if (speed == _speed) return;
+            if (_speed == 1) { _gameRate = Application.targetFrameRate; _gameDelta = Time.captureDeltaTime; }
+            _speed = speed;
+            if (speed == 1) { Time.captureDeltaTime = _gameDelta; Application.targetFrameRate = _gameRate; return; }
+            _speedRate = -1;
+            KeepSpeed();
+        }
+
+        // 게임이 중간에 목표 프레임을 다시 정해도 배속을 유지한다
+        static void KeepSpeed()
+        {
+            if (_speed == 1 || Application.targetFrameRate == _speedRate) return;
+            if (_speedRate != -1) _gameRate = Application.targetFrameRate;
+            int rate = _gameRate > 0 ? _gameRate : TargetFrameRate;
+            _speedRate = _speed == 0 ? Unlimited : Mathf.Max(1, Mathf.RoundToInt(rate * _speed));
+            Time.captureDeltaTime = _gameDelta > 0 ? _gameDelta : 1f / rate;
+            Application.targetFrameRate = _speedRate;
+        }
+
+        // ---------------- 게임 오류 ----------------
+
+        class GameError { public string Message, Where; public int Count, Told; }
+
+        static readonly Dictionary<string, GameError> Errors = new Dictionary<string, GameError>();
+        static volatile int _errorCount;
+        static volatile bool _countErrors;
+        const int ErrorKinds = 200;
+
+        /// <summary>
+        /// [게임을 시작한 뒤의 오류 세기]
+        /// - 어느 스레드에서나 불린다. 숫자만 다른 메시지는 한 종류로 묶는다
+        /// </summary>
+        static void CountError(string message, string stack, LogType type)
+        {
+            if (!_countErrors || type == LogType.Log || type == LogType.Warning) return;
+            string line = message.TrimStart().Split('\n')[0].Trim();
+            string key = Regex.Replace(line, @"\d+", "#");
+            lock (Errors)
+            {
+                _errorCount++;
+                if (Errors.TryGetValue(key, out var e)) { e.Count++; return; }
+                if (Errors.Count >= ErrorKinds) return;
+                var at = Regex.Match(stack ?? "", @"\(at ((?:Assets|Packages)/[^)]+)\)");
+                Errors[key] = new GameError { Message = line.Length > 300 ? line.Substring(0, 300) : line, Where = at.Success ? at.Groups[1].Value : null, Count = 1 };
+            }
+        }
+
+        /// <summary>
+        /// [아직 알리지 않은 오류]
+        /// - 한 종류는 처음 한 번만 준다. HTTP 스레드에서 부른다
+        /// </summary>
+        static string NewErrors()
+        {
+            var parts = new List<string>();
+            lock (Errors)
+                foreach (var e in Errors.Values)
+                {
+                    if (e.Told == 0) parts.Add("{\"message\":" + Json(e.Message) + ",\"where\":" + Json(e.Where) + ",\"count\":" + e.Count + "}");
+                    e.Told = e.Count;
+                }
+            return "{\"ok\":true,\"errors\":[" + string.Join(",", parts) + "]}";
+        }
+
+        // ---------------- 입력 ----------------
+
+        class InputJob
+        {
+            // 누르기 전에는 null, 누른 뒤에는 누른 것 (GameUi.Press)
+            public IEnumerator<string> Steps;
+            // --until 의 조건. 없으면 null
+            public WatchState Until;
+            // 시킨 rt 가 중간에 끊겼다
+            public volatile bool Abandoned;
+            public readonly TaskCompletionSource<string> Done = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        static InputJob _input;
+        // 마지막으로 누른 게임 시간
+        static float _pressedAt;
+
+        /// <summary>
+        /// [누르기, 키 입력 진행]
+        /// - 한 번에 하나씩, 매 Tick 한 단계씩 진행한다
+        /// - 누른 뒤에 게임이 멈추거나 정지되는 것은 실패가 아니다. 버튼이 한 일이거나, 그 순간을 기다리던 wait --pause 가 멈춘 것이다
+        /// - 누르기 전에 --until 의 조건이 끝나면 누르지 않는다. 화면이 바뀌거나 게임이 멈춰 누를 수도 없다
+        /// </summary>
+        static void StepInput()
+        {
+            var job = Volatile.Read(ref _input);
+            if (job == null) return;
+            string result;
+            try
+            {
+                string stopped = !EditorApplication.isPlaying ? "게임이 정지됨" : EditorApplication.isPaused ? "게임이 일시정지됨" : null;
+                string pressed = job.Steps.Current;
+                bool skip = job.Abandoned || (pressed == null && job.Until?.Result != null);
+                if (stopped == null && !skip && job.Steps.MoveNext())
+                {
+                    if (pressed == null && job.Steps.Current != null) _pressedAt = Time.time;
+                    return;
+                }
+                if (stopped != null && pressed == null && !skip) throw new InvalidOperationException(EditorApplication.isPlaying ? "일시정지 중이라 게임이 입력을 받지 못함. 먼저 resume" : "실행 중이 아님");
+                result = "{\"ok\":true,\"pressed\":" + Json(pressed) + ",\"stopped\":" + Json(stopped) + "}";
+            }
+            catch (Exception e) { result = Fail((e is TargetInvocationException ? e.InnerException : e).Message); }
+            EndInput(job, result);
+        }
+
+        // 누르고 있던 것은 Dispose 에서 뗀다
+        static void EndInput(InputJob job, string result)
+        {
+            job.Steps.Dispose();
+            Volatile.Write(ref _input, null);
+            job.Done.SetResult(result);
+        }
+
+        /// <summary>
+        /// [입력을 시키고 끝나면 답하기]
+        /// - 기다리는 동안 0.5초마다 공백을 보낸다. 받는 쪽이 끊겼으면 실패하므로, 시킨 명령이 끝난 뒤에 혼자 누르는 일이 없다. JSON 앞의 공백은 무시된다
+        /// </summary>
+        static void RunInput(HttpListenerContext ctx, IEnumerator<string> steps, string until, double limitMs)
+        {
+            WatchState w = null;
+            if (until != null && !Watches.TryGetValue(until, out w)) { Respond(ctx, 200, Fail("기다리던 조건이 사라져 누르지 않음 (컴파일하거나 게임을 다시 시작함)")); return; }
+            var job = new InputJob { Steps = steps, Until = w };
+            if (Interlocked.CompareExchange(ref _input, job, null) != null) { Respond(ctx, 200, Fail("앞서 시킨 입력이 아직 끝나지 않음")); return; }
+            var res = ctx.Response;
+            res.ContentType = "application/json";
+            res.SendChunked = true;
+            try
+            {
+                double end = Clock.Elapsed.TotalMilliseconds + limitMs + 15000;
+                while (!job.Done.Task.Wait(500))
+                {
+                    if (Clock.Elapsed.TotalMilliseconds > end) { job.Abandoned = true; break; }
+                    if (w != null) Interlocked.Exchange(ref w.AskedTicks, Clock.Elapsed.Ticks);
+                    res.OutputStream.WriteByte((byte)' ');
+                    res.OutputStream.Flush();
+                }
+                var body = Encoding.UTF8.GetBytes(job.Abandoned ? Fail("에디터가 바빠 입력을 끝내지 못함") : job.Done.Task.Result);
+                res.OutputStream.Write(body, 0, body.Length);
+                res.Close();
+            }
+            catch (Exception e) when (Disconnected(e)) { job.Abandoned = true; }
+        }
+
+        static string ListUi()
+        {
+            var parts = new List<string>();
+            foreach (var t in GameUi.Find()) parts.Add("{\"at\":" + Json(t.Point) + ",\"name\":" + Json(t.Name) + ",\"parent\":" + Json(t.Parent) + ",\"text\":" + Json(t.Text) + ",\"blocked\":" + Json(t.Blocked) + "}");
+            return "{\"ok\":true,\"targets\":[" + string.Join(",", parts) + "]}";
         }
 
         // ---------------- 캡처 ----------------
@@ -599,12 +881,32 @@ namespace UnityRt
             _playOptions = null;
         }
 
-        static string Step()
+        // 멈춘 채 진행할 목표 프레임
+        static int _stepTo;
+        static int _pausedTicks;
+
+        /// <summary>
+        /// [다음 프레임]
+        /// - 진행은 StepFrames 가 이어서 한다. rt 는 프레임 번호로 끝난 것을 안다
+        /// </summary>
+        static string Step(int count)
         {
-            if (!EditorApplication.isPlaying) throw new InvalidOperationException("실행 중이 아님");
+            RequirePlaying();
             EditorApplication.isPaused = true;
-            EditorApplication.Step();
+            _stepTo = Math.Max(_stepTo, Time.frameCount) + count;
             return null;
+        }
+
+        /// <summary>
+        /// [목표까지 한 프레임씩 진행]
+        /// - Unity 는 멈추거나 한 프레임 진행한 바로 다음 Tick 까지 Step 을 무시한다 (실측). 셋째 Tick 에 부르고, 그래도 프레임이 그대로면 다시 부른다
+        /// </summary>
+        static void StepFrames()
+        {
+            if (!EditorApplication.isPlaying || !EditorApplication.isPaused) { _pausedTicks = 0; _stepTo = 0; return; }
+            if (++_pausedTicks < 3 || Time.frameCount >= _stepTo) return;
+            _pausedTicks = 0;
+            EditorApplication.Step();
         }
 
         /// <summary>
@@ -648,11 +950,11 @@ namespace UnityRt
 
         /// <summary>
         /// [명령 처리]
-        /// - 메인 스레드가 바쁘면 "접수됨" 으로 답한다. 실패로 답하면 나중에 실행된 것을 사용자가 모른다
+        /// - 메인 스레드가 바쁘면 "접수됨" 으로 답한다. 실패로 답하면 나중에 실행된 것을 사용자가 모른다. 결과가 필요한 조회는 busy 로 실패를 준다
         /// - 바로 앞에 같은 명령이 기다리는 중이면 새로 넣지 않는다. 여러 번 누른 것이 한꺼번에 실행되지 않게 한다
         /// - name 에 인자를 포함해, 인자가 다르면 다른 명령으로 본다
         /// </summary>
-        static string Send(string name, Func<string> run)
+        static string Send(string name, Func<string> run, int waitMs = CommandWaitMs, string busy = "{\"ok\":true,\"accepted\":true}")
         {
             Command c = null;
             _commandError = null; // 앞선 명령의 오류를 이번 명령의 것으로 읽지 않게 한다
@@ -661,7 +963,7 @@ namespace UnityRt
                 foreach (var q in Commands) c = q;
                 if (c == null || c.Name != name) { c = new Command { Name = name, Run = run }; Commands.Enqueue(c); }
             }
-            return c.Done.Task.Wait(CommandWaitMs) ? c.Done.Task.Result : "{\"ok\":true,\"accepted\":true}";
+            return c.Done.Task.Wait(waitMs) ? c.Done.Task.Result : busy;
         }
 
         // ---------------- HTTP ----------------
@@ -696,12 +998,23 @@ namespace UnityRt
                         if (Watches.TryGetValue(q["id"] ?? "", out var w)) { Interlocked.Exchange(ref w.AskedTicks, Clock.Elapsed.Ticks); Respond(ctx, 200, w.Result ?? "{\"met\":false}"); }
                         else Respond(ctx, 200, "{\"met\":false,\"error\":\"조건 대기가 이미 끝남\"}");
                         return;
-                    case "POST /unwatch": Watches.TryRemove(q["id"] ?? "", out _); Respond(ctx, 200, "{\"ok\":true}"); return;
+                    case "POST /watch-speed": float during = float.Parse(q["value"], CultureInfo.InvariantCulture); Respond(ctx, 200, Send("watch-speed " + q["id"], () => WatchSpeed(q["id"], during))); return;
+                    case "POST /unwatch": Respond(ctx, 200, Send("unwatch " + q["id"], () => Unwatch(q["id"]))); return;
                     case "POST /play": var scene = q["scene"]; bool fast = q["fast"] == "1"; Respond(ctx, 200, Send("play " + scene, () => Play(scene, fast))); return;
                     case "POST /stop": Respond(ctx, 200, Send("stop", () => { EditorApplication.isPlaying = false; return null; })); return;
                     case "POST /pause": Respond(ctx, 200, Send("pause", () => { EditorApplication.isPaused = true; return null; })); return;
                     case "POST /resume": Respond(ctx, 200, Send("resume", () => { EditorApplication.isPaused = false; return null; })); return;
-                    case "POST /step": Respond(ctx, 200, Send("step", Step)); return;
+                    case "POST /step": int frames = int.Parse(q["count"] ?? "1"); Respond(ctx, 200, Send("step " + frames, () => Step(frames))); return;
+                    case "POST /speed": float speed = float.Parse(q["value"], CultureInfo.InvariantCulture); Respond(ctx, 200, Send("speed " + speed, () => BaseSpeed(speed))); return;
+                    case "POST /errors": Respond(ctx, 200, NewErrors()); return;
+                    case "GET /ui": Respond(ctx, 200, Send("ui", ListUi, 20000, Fail("에디터가 바빠 20초 안에 목록을 만들지 못함"))); return;
+                    case "POST /press":
+                    case "POST /scroll":
+                    case "POST /key":
+                        double hold = double.Parse(q["hold"], CultureInfo.InvariantCulture), timeout = double.Parse(q["timeout"], CultureInfo.InvariantCulture);
+                        var steps = route == "POST /key" ? GameUi.Keys(q["keys"], hold) : route == "POST /scroll" ? GameUi.Scroll(q["from"], int.Parse(q["notches"]), timeout) : GameUi.Press(q["from"], q["to"], int.Parse(q["button"]), hold, timeout);
+                        RunInput(ctx, steps, q["until"], hold + timeout * 2);
+                        return;
                     case "POST /mute": Respond(ctx, 200, Send("mute", () => { EditorUtility.audioMasterMute = true; return null; })); return;
                     case "POST /unmute": Respond(ctx, 200, Send("unmute", () => { EditorUtility.audioMasterMute = false; return null; })); return;
                     case "POST /resolve": Respond(ctx, 200, Send("resolve", Resolve)); return;
@@ -722,9 +1035,13 @@ namespace UnityRt
             var mine = new ShotRequest();
             // 이미 찍는 중이면 그 결과를 같이 쓴다
             var shot = Interlocked.CompareExchange(ref _shot, mine, null) ?? mine;
-            if (!shot.Done.Task.Wait(20000)) { Respond(ctx, 503, Fail("에디터가 바빠 20초 안에 화면을 그리지 못함")); return; }
+            // 처음 그릴 때 셰이더를 컴파일한다. HDRP 는 빈 프로젝트도 20초가 넘는다 (실측)
+            if (!shot.Done.Task.Wait(90000)) { Respond(ctx, 503, Fail("에디터가 바빠 90초 안에 화면을 그리지 못함. 셰이더를 처음 컴파일하는 중일 수 있음")); return; }
             Respond(ctx, 200, "image/png", shot.Done.Task.Result);
         }
+
+        // 요청한 쪽이 먼저 끊었거나 서버를 닫음
+        static bool Disconnected(Exception e) { return e is IOException || e is HttpListenerException || e is ObjectDisposedException || e is InvalidOperationException; }
 
         static void Respond(HttpListenerContext ctx, int code, string json) { Respond(ctx, code, "application/json", Encoding.UTF8.GetBytes(json)); }
 
@@ -739,7 +1056,7 @@ namespace UnityRt
                 res.OutputStream.Write(body, 0, body.Length);
                 res.Close();
             }
-            catch (Exception e) when (e is IOException || e is HttpListenerException || e is ObjectDisposedException || e is InvalidOperationException) { /* 요청한 쪽이 먼저 끊음 */ }
+            catch (Exception e) when (Disconnected(e)) { }
         }
 
         // MJPEG: 새 프레임이 생길 때마다 한 장씩 보낸다. 느린 쪽은 밀린 프레임을 건너뛰고 최신 것만 받는다
@@ -771,11 +1088,11 @@ namespace UnityRt
                     output.Flush();
                 }
             }
-            catch (Exception e) when (e is IOException || e is HttpListenerException || e is ObjectDisposedException || e is InvalidOperationException) { /* 보는 쪽이 끊음 */ }
+            catch (Exception e) when (Disconnected(e)) { }
             finally
             {
                 Interlocked.Decrement(ref _streamClients);
-                try { res.Close(); } catch (Exception e) when (e is IOException || e is HttpListenerException || e is ObjectDisposedException || e is InvalidOperationException) { }
+                try { res.Close(); } catch (Exception e) when (Disconnected(e)) { }
             }
         }
 

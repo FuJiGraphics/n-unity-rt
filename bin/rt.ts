@@ -4,20 +4,21 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } 
 import { spawn } from 'node:child_process'
 import { dirname, extname, join, resolve } from 'node:path'
 import { type AgentState, askAgent, tellAgent } from '../src/agent.ts'
-import { CompileError, describe, evalCode, mute, pause, play, requireCli, resize, shot, step, stop, syncRunning, waitCalm, waitCondition } from '../src/game.ts'
-import { claim, COPY_MS, copyLife, ensureSlot, IDLE_MS, isOpening, liveOwners, markBusy, offerViewer, oldEditor, release, usedByOthers, viewerUrl } from '../src/life.ts'
+import { actUntil, CompileError, describe, evalCode, listTargets, type Met, mute, newErrors, pause, play, press, pressKeys, requireCli, resize, scroll, setSpeed, shot, step, stop, syncRunning, type Target, waitCalm, waitCondition } from '../src/game.ts'
+import { chooseSlot, claim, COPY_MS, copyLife, ensureSlot, IDLE_MS, isOpening, liveOwners, markBusy, offerViewer, oldEditor, release, usedByOthers, viewerUrl, waitReaders } from '../src/life.ts'
 import { allMemos, eraseMemos, type Memo, readMemo, writeMemo } from '../src/memo.ts'
 import { begin, type Kind } from '../src/recent.ts'
-import { assertSource, baseName, checkName, copyEdits, EDITS, editsHint, isProtected, isStale, lastUsed, loadSlot, lockChoice, lockSlot, markUsed, notFolderAbove, projectRoot, registerSlot, sameSource, setProtected, setStale, type Slot, slotDir, slotExists, slotNames, slotsToReuse, stopEditor, type SyncResult, syncSlot, updateSlot } from '../src/slot.ts'
-import { findSession, freePort, isAlive, UTF8_ENV } from '../src/sys.ts'
+import { assertSource, checkName, copyEdits, EDITS, editsHint, isProtected, isStale, lastUsed, loadSlot, lockChoice, lockSlot, markUsed, notFolderAbove, projectRoot, registerSlot, sameSource, setProtected, setStale, type Slot, slotDir, slotExists, slotNames, stopEditor, type SyncResult, syncSlot, updateSlot } from '../src/slot.ts'
+import { findSession, freeMemory, freePort, isAlive, run } from '../src/sys.ts'
 import { archiveSaved, assertRemovable, emptyTrash, removeSlot, tidy } from '../src/tidy.ts'
-import { command } from '../src/unity.ts'
+import { CLI_ENV, command } from '../src/unity.ts'
 import { serveViewer, stopViewer, viewerInfo } from '../src/view.ts'
 
 const USAGE = `사용법: unity-rt <명령> [슬롯] [인자]
 
 열고 닫기
-  open [프로젝트 폴더] [--name 이름]   열기. 사본을 만들고 Unity 를 켠다. 이미 열려 있으면 원본의 최신 코드를 반영
+  open [프로젝트 폴더] [--name 이름 | --new]
+                                       열기. 사본을 만들고 Unity 를 켠다. 이미 열려 있으면 원본의 최신 코드를 반영 (--new: 이미 연 것과 따로 하나 더)
   close                                지금 끄기. 다음에 쓸 사본 하나는 남기고, 추가로 연 사본은 지운다. 안 쓰면 자동으로 되므로 보통은 필요 없음
   clean [슬롯]                         안 쓰는 사본을 지금 모두 지우기. 슬롯을 쓰면 그것만 지운다. 고친 파일은 보관한다
   protect, unprotect                   삭제 방지 켜기, 끄기. 켠 사본은 자동 정리와 clean, close 가 지우지 않는다
@@ -26,37 +27,65 @@ const USAGE = `사용법: unity-rt <명령> [슬롯] [인자]
   memo ['내용']                        사본의 제목 메모 쓰기 (로그인한 계정 등). 내용 없이 쓰면 모든 메모 보기, '' 는 지우기
 
 게임 조작
-  play [--scene 경로] [--until '식'] [--fast]
-                                       게임 시작. 실행될 때까지 대기 (--until: C# 식이 참이 될 때까지 더 대기, --fast: 코드를 다시 불러오지 않고 바로 시작)
+  play [--scene 경로] [--until '식' [--pause] [--speed 배수|max]] [--fast]
+                                       게임 시작. 실행될 때까지 대기 (--until: C# 식이 참이 될 때까지 더 대기, --pause: 그 프레임에서 멈춤, --speed: 그동안만 빠르게, --fast: 코드를 다시 불러오지 않고 바로 시작)
   stop, pause, resume, step [횟수]     정지, 일시정지, 계속, 다음 프레임
+  speed 8 | max | 1                    배속. 프레임마다의 계산은 보통 속도와 같다 (max: 낼 수 있는 만큼 빠르게, 1: 보통)
   size 1080x1920 | auto                게임 해상도
   mute, unmute                         게임 소리 끄기, 켜기. 처음에는 꺼져 있음
+
+누르기 (<대상>: 화면에 보이는 글자, 오브젝트 이름, 부모/이름, 또는 screenshot 그림의 왼쪽 위 기준 좌표 960,340)
+  ui [--all]                           지금 누를 수 있는 것과 좌표 (--all: 가려지거나 꺼진 것도)
+  tap <대상>... [--hold 초]            차례로 누르기. 나타나서 누를 수 있을 때까지 기다린다 (기본 5초)
+  drag <대상> <대상> [--hold 초]       누른 채 옮기고 떼기 (목록 넘기기, 칸에 놓기, 조이스틱)
+  둘 다 [--right]                      마우스 오른쪽 버튼으로
+  move <대상> [<대상>]                 누르지 않고 마우스만 옮기기 (툴팁, 조준, 시점 돌리기)
+  scroll <대상> <칸>                   그 자리에서 휠 굴리기 (3: 위로 세 칸, -3: 아래로 세 칸)
+  key <키>... [--hold 초]              키 누르기: Space, Escape, W, LeftShift+W
+  모두 [--until '식' [--pause] [--speed 배수|max]] [--timeout 초]
+                                       누른 결과로 C# 식이 참이 될 때까지 대기. 누르기 전에 등록해 짧은 순간도 잡는다
 
 확인
   screenshot [파일.png]                UI 를 포함한 게임 화면 저장
   logs [--level log|warn|error] [--grep 정규식] [--since-play] [--full]
   eval '코드' | --file 경로            에디터에서 C# 실행 (return 값 출력)
-  wait '식' [--pause] [--timeout 초]   C# 식이 참이 될 때까지 대기 (--pause: 그 프레임에서 멈춤)
+  wait '식' [--pause] [--speed 배수|max] [--timeout 초]
+                                       C# 식이 참이 될 때까지 대기 (--pause: 그 프레임에서 멈춤, --speed: 그동안만 빠르게). 일시정지 상태면 이어서 진행한다
 
 코드
   sync [--play] [--keep]               원본 코드 반영, 컴파일 결과까지 대기 (--play: 정지 후 반영하고 다시 시작. --scene, --fast 도 쓸 수 있다. --keep: 사본에서 고친 파일 유지)
   unity <인자...>                      공식 Unity CLI 의 unity command 실행
 
-게임 조작, 확인, 코드 명령에 --note '무엇을 확인하는지' 를 붙이면 화면의 최근 작업에 표시됨
+게임에서 새로 난 오류는 어느 명령이든 끝날 때 한 번 알린다
+게임 조작, 누르기, 확인, 코드 명령에 --note '무엇을 확인하는지' 를 붙이면 화면의 최근 작업에 표시됨
 슬롯은 이 세션이 쓰는 것이 하나면 생략 가능`
+
+/**
+ * [잘못 쓴 명령에 보여 줄 사용법]
+ * - 그 명령이 든 묶음만 보여 준다. 전체는 길어 AI 의 컨텍스트를 낭비한다
+ */
+function usageOf(cmd: string): string {
+  return USAGE.split('\n\n').find(group => new RegExp(`^  (\\w+, )*${cmd}\\b`, 'm').test(group)) ?? USAGE
+}
 
 // 값을 받는 옵션과 받지 않는 옵션
 const OPTIONS: Record<string, { values?: string[], flags?: string[], args: [min: number, max: number] }> = {
-  open: { values: ['name'], args: [0, 1] }, close: { args: [0, 0] }, clean: { args: [0, 1] }, restart: { args: [0, 0] },
+  open: { values: ['name'], flags: ['new'], args: [0, 1] }, close: { args: [0, 0] }, clean: { args: [0, 1] }, restart: { args: [0, 0] },
   protect: { args: [0, 0] }, unprotect: { args: [0, 0] },
   status: { flags: ['json'], args: [0, 0] }, list: { args: [0, 0] }, memo: { args: [0, 1] },
-  play: { values: ['scene', 'until', 'timeout'], flags: ['fast'], args: [0, 0] },
+  play: { values: ['scene', 'until', 'speed', 'timeout'], flags: ['fast', 'pause'], args: [0, 0] },
   stop: { args: [0, 0] }, pause: { args: [0, 0] }, resume: { args: [0, 0] }, step: { args: [0, 1] },
-  size: { args: [1, 1] }, mute: { args: [0, 0] }, unmute: { args: [0, 0] },
+  speed: { args: [1, 1] }, size: { args: [1, 1] }, mute: { args: [0, 0] }, unmute: { args: [0, 0] },
+  ui: { flags: ['all'], args: [0, 0] },
+  tap: { values: ['hold', 'until', 'speed', 'timeout'], flags: ['pause', 'right'], args: [1, Infinity] },
+  drag: { values: ['hold', 'until', 'speed', 'timeout'], flags: ['pause', 'right'], args: [2, 2] },
+  move: { values: ['hold', 'until', 'speed', 'timeout'], flags: ['pause'], args: [1, 2] },
+  scroll: { values: ['until', 'speed', 'timeout'], flags: ['pause'], args: [2, 2] },
+  key: { values: ['hold', 'until', 'speed', 'timeout'], flags: ['pause'], args: [1, Infinity] },
   screenshot: { args: [0, 1] },
   logs: { values: ['level', 'grep', 'tail'], flags: ['since-play', 'full'], args: [0, 0] },
   eval: { values: ['file', 'timeout'], args: [0, 1] },
-  wait: { values: ['timeout'], flags: ['pause'], args: [1, 1] },
+  wait: { values: ['speed', 'timeout'], flags: ['pause'], args: [1, 1] },
   sync: { values: ['scene'], flags: ['play', 'fast', 'keep'], args: [0, 0] },
   // 내부용: 뷰어 서버, 화면의 다시 켜기 버튼, 뒤에서 정리
   view: { values: ['port'], args: [0, 0] }, wake: { args: [0, 0] }, tidy: { args: [0, 0] },
@@ -71,6 +100,7 @@ const SIMILAR: Record<string, string> = {
   shot: 'screenshot', capture: 'screenshot', log: 'logs', console: 'logs', exec: 'eval', execute: 'eval',
   silence: 'mute', sound: 'unmute', reload: 'sync', refresh: 'sync', update: 'sync', compile: 'sync', resize: 'size', resolution: 'size', ls: 'list', info: 'status',
   title: 'memo', label: 'memo', account: 'memo',
+  click: 'tap', press: 'tap', touch: 'tap', swipe: 'drag', hover: 'move', look: 'move', mouse: 'move', wheel: 'scroll', zoom: 'scroll', keys: 'key', type: 'key', input: 'key', buttons: 'ui', elements: 'ui', timescale: 'speed', fast: 'speed',
 }
 
 const out = (s: string) => console.log(s)
@@ -85,7 +115,12 @@ function parse(cmd: string, argv: string[]): Parsed {
   const p: Parsed = { args: [], opt: {}, flag: new Set() }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
-    if (!a.startsWith('--')) { p.args.push(a); continue }
+    if (!a.startsWith('--')) {
+      // 인자로 받으면 'tap 시작 -right' 가 왼쪽 버튼으로 누른 뒤에 실패한다
+      if (a.startsWith('-') && [...values, ...spec.flags ?? []].includes(a.slice(1))) throw new Error(`${a} 는 -${a} 로 쓴다`)
+      p.args.push(a)
+      continue
+    }
     const name = a.slice(2)
     if (values.includes(name)) {
       if (argv[i + 1] === undefined) throw new Error(`${a} 뒤에 값이 필요함`)
@@ -97,9 +132,17 @@ function parse(cmd: string, argv: string[]): Parsed {
 }
 
 const seconds = (text: string | undefined, fallback: number) => {
-  const n = Number(text ?? fallback)
+  if (text === undefined) return fallback * 1000
+  const n = Number(text)
   if (!(n > 0)) throw new Error(`시간은 0 보다 큰 초 단위 숫자: ${text}`)
   return n * 1000
+}
+
+// 배속. max 는 0 으로 보낸다
+const speedOf = (text: string) => {
+  const n = text === 'max' ? 0 : Number(text.replace(/x$/, ''))
+  if (!(n >= 0) || (n === 0 && text !== 'max') || n > 1000) throw new Error(`배속은 1 (보통), 8 같은 배수, max 중 하나: ${text}`)
+  return n
 }
 
 /**
@@ -107,13 +150,13 @@ const seconds = (text: string | undefined, fallback: number) => {
  * - 첫 인자가 슬롯 이름이면 그 슬롯. 아니면 이 세션이 쓰는 슬롯이 하나일 때, 또는 현재 폴더의 프로젝트에 빈 슬롯이 하나일 때 그 슬롯
  * - 여러 개면 고르지 않고 실패한다. 다른 세션의 게임을 조작할 수 있다
  */
-async function pickSlot(p: Parsed, [min, max]: [number, number]): Promise<string> {
+async function pickSlot(cmd: string, p: Parsed, [min, max] = OPTIONS[cmd].args): Promise<string> {
   const named = p.args[0] && /^[^./\\][^/\\]*$/.test(p.args[0]) && slotExists(p.args[0]) ? p.args.shift() : undefined
   if (p.args.length > max) {
     if (!named && p.args.length === max + 1) loadSlot(p.args[0]) // 슬롯 이름을 잘못 쓴 것. 있는 이름을 알려 주며 실패한다
-    throw new Error(`필요 없는 인자: ${p.args.slice(max).join(' ')}\n${USAGE}`)
+    throw new Error(`필요 없는 인자: ${p.args.slice(max).join(' ')}\n${usageOf(cmd)}`)
   }
-  if (p.args.length < min) throw new Error(`인자가 부족함\n${USAGE}`)
+  if (p.args.length < min) throw new Error(`인자가 부족함\n${usageOf(cmd)}`)
   if (named) return checkName(named)
   const names = slotNames(), me = await findSession()
   const mine = (await Promise.all(names.map(async n => me && (await liveOwners(n)).some(o => o.pid === me.pid) ? n : ''))).filter(Boolean)
@@ -127,19 +170,6 @@ async function pickSlot(p: Parsed, [min, max]: [number, number]): Promise<string
   throw new Error(['이 세션이 연 것이 없음. 열기: unity-rt open <프로젝트 폴더>',
     ...existsSync(EDITS) ? [`지운 사본에서 고친 파일: ${EDITS}`] : [],
     ...names.length > 0 ? [`다른 슬롯: ${names.map(n => `${n} (${loadSlot(n).source})`).join(', ')}`] : []].join('\n'))
-}
-
-/**
- * [open 이 쓸 슬롯]
- * - 이 세션이 쓰던 슬롯, 비어 있는 슬롯(slotsToReuse) 순. 모두 다른 세션이 쓰는 중이면 기본 이름이나 번호로 새로 만든다
- */
-async function chooseSlot(source: string): Promise<string> {
-  const me = await findSession(), base = baseName(source)
-  const same = slotNames().filter(n => sameSource(loadSlot(n), source)).sort((a, b) => lastUsed(b) - lastUsed(a))
-  for (const n of same) if (me && (await liveOwners(n)).some(o => o.pid === me.pid)) return n
-  for (const n of slotsToReuse(source)) if (!await usedByOthers(n)) return n
-  if (!slotExists(base)) return base
-  for (let i = 2; ; i++) if (!slotExists(`${base}-${i}`)) return `${base}-${i}`
 }
 
 function reportSync(r: SyncResult): void {
@@ -202,16 +232,32 @@ async function working<T>(name: string, kind: Kind, text: string, work: () => Pr
   } catch (e) { end(true); throw e } finally { markUsed(name); release() }
 }
 
+// 여유 메모리가 이보다 적으면 알린다(%). Unity 하나가 1.5GB 에서 시작해 게임에 따라 더 쓴다 (실측)
+const LOW_MEMORY = 25
+
+/**
+ * [그사이 난 게임 오류 알리기]
+ * - 종류마다 한 번만 알린다. 명령이 성공했는지와는 다른 일이라 결과와 종료 코드는 바꾸지 않는다
+ */
+async function reportErrors(slot: Slot): Promise<void> {
+  const errors = await newErrors(slot)
+  if (errors.length === 0) return
+  info(`[rt] 게임에서 새로 난 오류 ${errors.length}종류`)
+  for (const e of errors.slice(0, 3)) info(`  ${e.message}${e.where ? ` (${e.where})` : ''}${e.count > 1 ? ` - ${e.count}번` : ''}`)
+  info(`  ${errors.length > 3 ? `외 ${errors.length - 3}종류. ` : ''}자세히: unity-rt logs ${slot.name} --since-play --level error --full`)
+}
+
 async function open(p: Parsed): Promise<void> {
   // 폴더 대신 슬롯 이름을 써도 된다
   const named = p.args[0] && !existsSync(p.args[0]) && slotNames().includes(p.args[0].normalize('NFC')) ? loadSlot(p.args[0]) : undefined
-  if (named) p.opt.name ??= named.name
+  if (named && !p.flag.has('new')) p.opt.name ??= named.name
   const source = projectRoot(named?.source ?? p.args[0] ?? process.cwd())
   if (!source) throw new Error(`Unity 프로젝트 폴더가 아님: ${resolve(p.args[0] ?? process.cwd())}`)
+  if (p.flag.has('new') && p.opt.name) throw new Error('--new 는 이름을 알아서 정함. --name 과 같이 쓰지 않는다')
   const me = await findSession(), unlock = await lockChoice(info)
   let name: string, fresh: boolean, known: boolean, others: boolean
   try {
-    name = p.opt.name ? checkName(p.opt.name) : await chooseSlot(source)
+    name = p.opt.name ? checkName(p.opt.name) : await chooseSlot(source, p.flag.has('new'))
     // 이미 있는 슬롯은 다른 rt 가 몇 분 동안 잠그고 켜는 중일 수 있다. 등록하려고 기다리지 않는다
     fresh = !slotExists(name) && await registerSlot(source, name)
     if (!fresh) assertSource(name, source)
@@ -222,9 +268,13 @@ async function open(p: Parsed): Promise<void> {
     others = !stale && await usedByOthers(name)
     if (!fresh && !known && !others) setStale(name, true)
     await claim(name)
+    // AI 세션 밖에서 열면 쓰는 세션으로 기록되지 않는다. 끝날 때까지 사용 중으로 두어, 동시에 실행한 다른 open --new 가 같은 슬롯을 고르지 않게 한다
+    process.once('exit', await markBusy(name))
   } finally { unlock() }
   const before = loadSlot(name)
-  const now = await isAlive(before.editorPid, before.project) ? await askAgent(before) : undefined
+  const on = await isAlive(before.editorPid, before.project), now = on ? await askAgent(before) : undefined
+  const free = on ? 100 : await freeMemory()
+  if (free < LOW_MEMORY) info(`[rt] 여유 메모리가 ${free}% 라 컴퓨터가 느려질 수 있음. 다 쓴 사본 끄기: unity-rt close <슬롯> (unity-rt list 로 확인)`)
   // 원본을 반영하면 안 되는 이유. 다른 세션의 작업, 실행 중인 게임, 이 세션이 사본에 넣은 코드, 삭제 방지를 켠 사본에서 고친 것을 지킨다
   const edited = (known || isProtected(name)) && (await copyEdits(before)).length > 0 ? ' --keep' : ''
   const skip = fresh || !before.created ? undefined
@@ -284,6 +334,7 @@ async function sync(name: string, keep: boolean, replay: boolean, note?: string)
   // 꺼졌는지는 잠금 안에서 본다. 기다리는 동안 다른 rt 가 켰으면 켜진 에디터에 반영해야 한다
   const unlock = await lockSlot(name, info)
   try {
+    await waitReaders(name)
     const slot = loadSlot(name)
     if (slot.created && !await isAlive(slot.editorPid, slot.project)) synced = await syncSlot(slot, keep)
   } finally { unlock() }
@@ -298,7 +349,7 @@ async function sync(name: string, keep: boolean, replay: boolean, note?: string)
   if (replay) await working(name, 'stop', '게임 정지', () => stop(slot))
   reportSync(await working(name, 'sync', note ?? '바뀐 코드 반영', async () => {
     const unlock = await lockSlot(name, info)
-    try { return await syncRunning(slot, keep) } finally { unlock() }
+    try { await waitReaders(name); return await syncRunning(slot, keep) } finally { unlock() }
   }, note ? undefined : syncText))
 }
 
@@ -384,12 +435,13 @@ function oldMemo(name: string, text: string | undefined): void {
 type LogEntry = { timestampUtc: string, level: string, message: string, stackTrace?: string }
 
 async function logs(name: string, p: Parsed): Promise<void> {
-  const slot = await ready(name)
   const level = p.opt.level ?? 'log'
   if (!['log', 'warn', 'error'].includes(level)) throw new Error('--level 은 log, warn, error 중 하나')
   // 공식 패키지가 보관하는 최대 줄 수
   const tail = Number(p.opt.tail ?? 2000)
   if (!Number.isInteger(tail) || tail < 1) throw new Error('--tail 은 1 이상의 정수')
+  const grep = p.opt.grep ? new RegExp(p.opt.grep, 'i') : undefined
+  const slot = await ready(name)
   await requireCli(slot)
   const r = await working(name, 'other', p.opt.note ?? '콘솔 로그 확인', () =>
     command<{ entries: LogEntry[] }>(slot.project, ['console', 'get', '--tail', String(tail), '--level', level]))
@@ -397,7 +449,6 @@ async function logs(name: string, p: Parsed): Promise<void> {
   const now = p.flag.has('since-play') ? await waitCalm(slot) : undefined
   if (now?.playedAt === 0) throw new Error('이번에 켠 뒤로 게임을 시작한 적이 없음')
   const since = now?.playedAt ?? 0
-  const grep = p.opt.grep ? new RegExp(p.opt.grep, 'i') : undefined
   // 같은 메시지는 묶는다. 처음과 마지막 시각을 남겨 순서를 알 수 있게 한다
   const groups = new Map<string, { first: string, last: string, count: number, e: LogEntry }>()
   for (const e of r.entries) {
@@ -481,6 +532,7 @@ async function restart(name: string): Promise<void> {
   if (!stale) await assertOpened(name)
   let result: SyncResult | undefined
   await turnOff(name, '다시 켜는 중이에요.', async () => {
+    await waitReaders(name)
     const slot = loadSlot(name)
     if (slot.created) result = await syncSlot(slot, !stale || isProtected(name))
   })
@@ -499,9 +551,8 @@ async function restart(name: string): Promise<void> {
 async function passthrough(argv: string[]): Promise<void> {
   const at = argv.indexOf('--note'), note = at < 0 ? undefined : argv.splice(at, 2)[1]
   const p: Parsed = { args: argv, opt: {}, flag: new Set() }
-  const name = await pickSlot(p, [1, Infinity])
+  const name = await pickSlot('unity', p, [1, Infinity])
   const args = p.args
-  if (args.length === 0) throw new Error(USAGE)
   if (args.some(a => /^--project-path(=|$)/.test(a))) throw new Error('--project-path 는 rt 가 붙임. 빼고 다시 실행')
   if (args.includes('capture') && args.includes('screen')) throw new Error('--source screen 은 사용자 화면에 Unity 창을 띄움. 대신: unity-rt screenshot')
   const slot = await ready(name)
@@ -510,37 +561,39 @@ async function passthrough(argv: string[]): Promise<void> {
   // 테스트와 메뉴는 프로젝트 코드를 실행한다. static 값이 바뀔 수 있어 다음 --fast 는 보통 방식으로 시작하게 한다
   // 명령 앞에 옵션이 오거나 여러 명령을 JSON 하나로 묶을 수도 있어 전체에서 찾는다. 잘못 걸려도 시작이 몇 초 늦을 뿐이다
   if (/\btest\b|invoke_menu/.test(args.join(' '))) await tellAgent(slot, 'touched')
-  const code = await working(name, 'other', note ?? 'Unity 명령 실행', () => new Promise<number>((ok, fail) => {
-    const child = spawn('unity', ['--no-banner', '--non-interactive', 'command', '--project-path', slot.project, ...args], { stdio: 'inherit', env: UTF8_ENV })
-    child.on('error', fail)
-    child.on('close', c => ok(c ?? 1))
-  }))
-  process.exitCode = code
+  try {
+    process.exitCode = await working(name, 'other', note ?? 'Unity 명령 실행', () => new Promise<number>((ok, fail) => {
+      const child = spawn('unity', ['--no-banner', '--non-interactive', 'command', '--project-path', slot.project, ...args], { stdio: 'inherit', env: CLI_ENV })
+      child.on('error', fail)
+      child.on('close', c => ok(c ?? 1))
+    }))
+  } finally { await reportErrors(slot) }
 }
 
 /**
  * [게임 시작]
  * - 요청한 방식과 다르면 알린다. --fast 를 썼는데 보통 방식으로 시작했거나, 보통 방식을 원하는데 이미 --fast 로 실행 중인 경우
+ * - 열 장면을 정하지 못해 빈 장면으로 시작했으면 있는 장면을 알린다. 코드로 모든 것을 만드는 게임도 있어 실패로 보지 않는다
  */
 async function start(slot: Slot, p: Parsed, timeoutMs: number): Promise<AgentState> {
   const from = Date.now(), fast = p.flag.has('fast')
-  const s = await working(slot.name, 'play', p.opt.note ?? '게임 시작', () => play(slot, p.opt.scene, timeoutMs, fast))
+  const s = await working(slot.name, 'play', p.opt.note ?? '게임 시작', () => play(slot, p.opt.scene, timeoutMs, fast, !p.opt.until))
+  if (!s.scene && !p.opt.scene && s.playedAt >= from) {
+    const scenes = (await run('find', [join(slot.project, 'Assets'), '-name', '*.unity'])).stdout.split('\n').filter(Boolean).map(f => f.slice(slot.project.length + 1)).sort()
+    if (scenes.length > 0) info(`[rt] Build Settings 에 장면이 없어 빈 장면으로 시작함. 장면을 정하려면 stop 한 뒤: unity-rt play --scene <경로>\n  있는 장면 ${scenes.length}개: ${scenes.slice(0, 5).join(', ')}`)
+  }
   if (fast && !s.fast && s.playedAt >= from) info('[rt] --fast 를 쓰지 않고 시작함. 코드를 불러온 뒤 게임, eval, 테스트, 메뉴 중 하나를 실행했음 (또는 프로젝트가 스스로 코드를 다시 불러오지 않게 정해 둠)')
   if (!fast && s.fast && s.playedAt < from) info('[rt] --fast 로 시작한 게임이 이미 실행 중이라 다시 시작하지 않음. 보통 방식으로 확인하려면 stop 한 뒤 play')
   return s
 }
 
-const CONTROL: Record<string, { text: string, run: (slot: Slot, p: Parsed) => ReturnType<typeof stop> }> = {
-  stop: { text: '게임 정지', run: s => stop(s) },
-  pause: { text: '일시정지', run: s => pause(s, true) },
-  resume: { text: '계속', run: s => pause(s, false) },
-  step: { text: '다음 프레임', run: (s, p) => {
-    const n = Number(p.args[0] ?? 1)
-    if (!Number.isInteger(n) || n < 1 || n > 1000) throw new Error('횟수는 1 에서 1000 사이의 정수')
-    return step(s, n)
-  } },
-  mute: { text: '소리 끄기', run: s => mute(s, true) },
-  unmute: { text: '소리 켜기', run: s => mute(s, false) },
+const CONTROL: Record<string, { text: string, act: (slot: Slot, count: number) => Promise<AgentState> }> = {
+  stop: { text: '게임 정지', act: s => stop(s) },
+  pause: { text: '일시정지', act: s => pause(s, true) },
+  resume: { text: '계속', act: s => pause(s, false) },
+  step: { text: '다음 프레임', act: (s, count) => step(s, count) },
+  mute: { text: '소리 끄기', act: s => mute(s, true) },
+  unmute: { text: '소리 켜기', act: s => mute(s, false) },
 }
 
 async function main(): Promise<void> {
@@ -554,7 +607,7 @@ async function main(): Promise<void> {
   const p = parse(cmd, argv)
   // 슬롯을 고르지 않는 명령
   if (['open', 'list', 'clean', 'tidy'].includes(cmd) && p.args.length > OPTIONS[cmd].args[1])
-    throw new Error(`필요 없는 인자: ${p.args.slice(OPTIONS[cmd].args[1]).join(' ')}\n${USAGE}`)
+    throw new Error(`필요 없는 인자: ${p.args.slice(OPTIONS[cmd].args[1]).join(' ')}\n${usageOf(cmd)}`)
   if (cmd === 'open') return open(p)
   if (cmd === 'list') return list()
   if (cmd === 'memo' && p.args.length === 0) return printMemos(allMemos())
@@ -564,7 +617,7 @@ async function main(): Promise<void> {
   if (cmd === 'clean' && p.args.length > 0) return remove(loadSlot(checkName(p.args[0])).name)
   if (cmd === 'clean' || cmd === 'tidy') return clean(cmd === 'clean')
 
-  const name = await pickSlot(p, OPTIONS[cmd].args)
+  const name = await pickSlot(cmd, p)
   if (cmd === 'memo') return memo(name, p.args[0])
   if (cmd === 'view') return serveViewer(name, Number(p.opt.port ?? await freePort()))
   if (cmd === 'wake') { await ensureSlot(name, info, 'user'); return }
@@ -589,40 +642,100 @@ async function main(): Promise<void> {
       const unlock = await lockSlot(name, info)
       try { updateSlot(name, { leftOut: undefined }) } finally { unlock() }
     }
-    if (p.flag.has('play')) out(describe(await start(loadSlot(name), p, 300_000)))
+    if (p.flag.has('play')) {
+      try { out(describe(await start(loadSlot(name), p, 300_000))) } finally { await reportErrors(loadSlot(name)) }
+    }
     await offerViewer(loadSlot(name), info)
     return
   }
 
+  const job = game(cmd, p)
   const slot = await ready(name)
   await offerViewer(slot, info)
-  const note = p.opt.note
-  if (CONTROL[cmd]) out(describe(await working(name, cmd as Kind, note ?? CONTROL[cmd].text, () => CONTROL[cmd].run(slot, p))))
-  else if (cmd === 'play') {
-    const from = Date.now(), timeout = seconds(p.opt.timeout, 300)
-    let s = await start(slot, p, timeout)
-    if (p.opt.until) {
-      await working(name, 'wait', note ?? '준비될 때까지 대기', () => waitCondition(slot, p.opt.until!, false, Math.max(1000, timeout - (Date.now() - from))))
-      s = await waitCalm(slot)
-    }
-    out(`${describe(s)} (${((Date.now() - from) / 1000).toFixed(1)}초)`)
-  } else if (cmd === 'eval') {
-    if (!p.opt.file === !p.args[0]) throw new Error("코드나 --file 중 하나를 지정: unity-rt eval 'return Time.frameCount;'")
-    await requireCli(slot)
-    if (p.opt.file && !existsSync(p.opt.file)) throw new Error(`파일 없음: ${resolve(p.opt.file)}`)
-    const r = await working(name, 'other', note ?? '게임 코드 실행', () => evalCode(slot, p.opt.file ? { file: resolve(p.opt.file) } : { code: p.args[0] }, seconds(p.opt.timeout, 30) / 1000))
-    out(typeof r === 'string' ? r : JSON.stringify(r, null, 2))
-  } else if (cmd === 'wait') {
-    const frame = await working(name, 'wait', note ?? (p.flag.has('pause') ? '조건이 맞으면 멈추도록 대기' : '조건 대기'), () => waitCondition(slot, p.args[0], p.flag.has('pause'), seconds(p.opt.timeout, 60)))
-    out(`프레임 ${frame} 에서 참이 됨${p.flag.has('pause') ? '. 일시정지함' : ''}`)
-  } else if (cmd === 'screenshot') {
-    if (p.args[0] && extname(p.args[0]).toLowerCase() !== '.png') throw new Error(`저장할 파일은 .png 여야 함: ${p.args[0]}`)
-    out(saveShot(name, p.args[0], await working(name, 'other', note ?? '화면 저장', () => shot(slot))))
-  } else if (cmd === 'size') {
-    const m = p.args[0].match(/^(\d+)x(\d+)$/)
-    if (!m && p.args[0] !== 'auto') throw new Error('크기는 1080x1920 처럼 쓰거나 auto')
-    out(describe(await working(name, 'other', note ?? '게임 해상도 변경', () => resize(slot, Number(m?.[1] ?? 0), Number(m?.[2] ?? 0)))))
+  try { await job(slot) } finally { await reportErrors(slot) }
+}
+
+const reportMet = (r: Met, paused: boolean) =>
+  out(r.playing ? `프레임 ${r.frame} 에서 참이 됨 (게임 시간 ${r.seconds}초 뒤)${paused ? '. 일시정지함' : ''}` : '참이 됨. 게임이 실행 중이 아닌 상태에서 검사함')
+
+/**
+ * [게임을 쓰는 명령]
+ * - 잘못 쓴 옵션은 여기서 바로 실패한다. 꺼진 사본이면 켜는 데 수십 초가 걸린다
+ * - 반환값: 준비된 슬롯에서 할 일
+ */
+function game(cmd: string, p: Parsed): (slot: Slot) => Promise<void> {
+  const { note, until } = p.opt, pause = p.flag.has('pause')
+  const speed = p.opt.speed === undefined ? undefined : speedOf(p.opt.speed)
+  if (!until && cmd !== 'wait' && (pause || speed !== undefined))
+    throw new Error(`--pause 와 --speed 는 --until 과 같이 쓴다${cmd === 'play' ? '. 계속 빠르게 하려면 시작한 뒤: unity-rt speed 8' : ''}`)
+  if (CONTROL[cmd]) {
+    const { text, act } = CONTROL[cmd], count = Number(p.args[0] ?? 1)
+    if (!Number.isInteger(count) || count < 1 || count > 1000) throw new Error('횟수는 1 에서 1000 사이의 정수')
+    return async slot => out(describe(await working(slot.name, cmd as Kind, note ?? text, () => act(slot, count))))
   }
+  if (cmd === 'play') {
+    const timeout = seconds(p.opt.timeout, 300)
+    return async slot => {
+      const from = Date.now()
+      let s = await start(slot, p, timeout)
+      if (until) {
+        await working(slot.name, 'wait', note ?? '준비될 때까지 대기', () => waitCondition(slot, until, { pause, speed, timeoutMs: Math.max(1000, timeout - (Date.now() - from)) }))
+        s = await waitCalm(slot)
+      }
+      out(`${describe(s)} (${((Date.now() - from) / 1000).toFixed(1)}초)`)
+    }
+  }
+  if (cmd === 'eval') {
+    const file = p.opt.file && resolve(p.opt.file), timeout = seconds(p.opt.timeout, 30)
+    if (!file === !p.args[0]) throw new Error("코드나 --file 중 하나를 지정: unity-rt eval 'return Time.frameCount;'")
+    if (file && !existsSync(file)) throw new Error(`파일 없음: ${file}`)
+    return async slot => {
+      await requireCli(slot)
+      const r = await working(slot.name, 'other', note ?? '게임 코드 실행', () => evalCode(slot, file ? { file } : { code: p.args[0] }, timeout / 1000))
+      out(typeof r === 'string' ? r : JSON.stringify(r, null, 2))
+    }
+  }
+  if (cmd === 'wait') {
+    const timeoutMs = seconds(p.opt.timeout, 60)
+    return async slot => reportMet(await working(slot.name, 'wait', note ?? (pause ? '조건이 맞으면 멈추도록 대기' : '조건 대기'), () => waitCondition(slot, p.args[0], { pause, speed, timeoutMs })), pause)
+  }
+  if (cmd === 'speed') {
+    const value = speedOf(p.args[0])
+    return async slot => out(describe(await working(slot.name, 'other', note ?? '배속 바꾸기', () => setSpeed(slot, value))))
+  }
+  if (cmd === 'ui') return async slot => {
+    const all = await working(slot.name, 'other', note ?? '누를 수 있는 것 찾기', () => listTargets(slot))
+    const ready = all.filter(t => !t.blocked), rest = all.filter(t => t.blocked)
+    const show = (t: Target) => out(`${t.at}  ${t.parent ? `${t.parent}/` : ''}${t.name}${t.text ? `  "${t.text}"` : ''}${t.blocked ? `  - ${t.blocked}` : ''}`)
+    ready.forEach(show)
+    if (p.flag.has('all')) rest.forEach(show)
+    else if (rest.length > 0) out(`지금 누를 수 없는 것 ${rest.length}개 더 있음 (--all 로 보기)`)
+    if (ready.length === 0) out('누를 수 있는 것을 찾지 못함. OnGUI 로 그린 것과 입력을 직접 읽는 게임은 찾을 수 없음. screenshot 으로 화면을 보고 좌표로 누르기: unity-rt tap 960,340')
+  }
+  if (cmd === 'tap' || cmd === 'drag' || cmd === 'move' || cmd === 'scroll' || cmd === 'key') {
+    const hold = seconds(p.opt.hold, cmd === 'drag' ? 0.6 : cmd === 'move' ? 0.3 : 0), appear = seconds(p.opt.timeout, 5), timeoutMs = seconds(p.opt.timeout, 60)
+    const button = cmd === 'move' ? 0 : p.flag.has('right') ? 2 : 1, notches = Number(p.args[1])
+    if (cmd === 'scroll' && (!Number.isInteger(notches) || notches === 0 || Math.abs(notches) > 100)) throw new Error(`휠은 3 이나 -3 처럼 1 에서 100 칸까지: ${p.args[1]}`)
+    const [verb, done] = { tap: ['누르기', '누름'], key: ['누르기', '누름'], drag: ['끌기', '옮김'], move: ['마우스 옮기기', '마우스 옮김'], scroll: ['휠 굴리기', '굴림'] }[cmd]
+    const text = `${p.args.map(a => `'${a}'`).join(', ')} ${button === 2 ? '오른쪽 버튼으로 ' : ''}${verb}`
+    return async slot => {
+      const acts = (cmd === 'tap' || cmd === 'key' ? p.args.map(a => [a]) : [p.args]).map(([from, to]) => async (until?: string) => {
+        const what = await (cmd === 'key' ? pressKeys(slot, from, hold, until) : cmd === 'scroll' ? scroll(slot, from, notches, appear, until) : press(slot, from, to, button, hold, appear, until))
+        if (what !== undefined) out(`${done} ${what}`)
+        return what !== undefined
+      })
+      if (until) reportMet(await working(slot.name, 'wait', note ?? `${text}, 결과 대기`, () => actUntil(slot, acts, until, { pause, speed, timeoutMs })), pause)
+      else await working(slot.name, 'other', note ?? text, async () => { for (const act of acts) await act() })
+    }
+  }
+  if (cmd === 'screenshot') {
+    if (p.args[0] && extname(p.args[0]).toLowerCase() !== '.png') throw new Error(`저장할 파일은 .png 여야 함: ${p.args[0]}`)
+    return async slot => out(saveShot(slot.name, p.args[0], await working(slot.name, 'other', note ?? '화면 저장', () => shot(slot))))
+  }
+  // size
+  const m = p.args[0].match(/^(\d+)x(\d+)$/)
+  if (!m && p.args[0] !== 'auto') throw new Error('크기는 1080x1920 처럼 쓰거나 auto')
+  return async slot => out(describe(await working(slot.name, 'other', note ?? '게임 해상도 변경', () => resize(slot, Number(m?.[1] ?? 0), Number(m?.[2] ?? 0)))))
 }
 
 main().catch(e => {

@@ -1,0 +1,253 @@
+// 새 사본을 빠르게 만드는 것: 폴더 복제, Library 를 가져올 곳, 바뀐 곳만 반영
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { after, test } from 'node:test'
+
+const base = realpathSync(mkdtempSync(join(tmpdir(), 'unity-rt-library-')))
+process.env.UNITY_RT_HOME = join(base, '도구')
+const { CLONE_TREE } = await import('../src/files.ts')
+const { findLibrary } = await import('../src/library.ts')
+const { changedRoot, loadSlot, slotDir, syncSlot } = await import('../src/slot.ts')
+const { run } = await import('../src/sys.ts')
+const { discardCopy, makeCopy } = await import('../src/tidy.ts')
+const { isLinkedWorktree, siblingProjects } = await import('../src/worktree.ts')
+after(() => rmSync(base, { recursive: true, force: true }))
+
+const write = (file: string, text: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text) }
+const read = (file: string) => readFileSync(file, 'utf8')
+const later = () => new Promise(r => setTimeout(r, 20))
+
+// ---------------- 폴더 복제 ----------------
+
+test('clone-tree 는 지금 소스로 만든 것이다 (아니면 npm run build:clone-tree)', () => {
+  const hash = createHash('sha256').update(readFileSync(join(import.meta.dirname, '../native/clone_tree.c'))).digest('hex')
+  assert.ok(readFileSync(CLONE_TREE).includes(`source:${hash}`))
+})
+
+test('파일이 많은 폴더도 내용, 시각, 권한, 링크까지 그대로 복제한다', async () => {
+  const from = join(base, '원본 폴더'), to = join(base, '복제')
+  // 나눠서 복제하는 기준(1000개)보다 많은 폴더와 적은 폴더
+  for (let d = 0; d < 12; d++) for (let f = 0; f < 100; f++) write(join(from, '많음', `폴더 ${d}`, '안', `${f}.txt`), `${d}/${f}`)
+  write(join(from, '.숨김'), 'h')
+  write(join(from, '도구.sh'), 'x'); chmodSync(join(from, '도구.sh'), 0o755)
+  write(join(from, '많음', '읽기 전용.txt'), 'r'); chmodSync(join(from, '많음', '읽기 전용.txt'), 0o444)
+  utimesSync(join(from, '많음', '폴더 3', '안', '7.txt'), 1e9, 1e9)
+  symlinkSync('../없는 곳', join(from, '많음', '링크'))
+  mkdirSync(join(from, '빈 폴더'))
+  symlinkSync(from, join(base, '원본 링크'))
+  const r = await run(CLONE_TREE, [join(base, '원본 링크'), to])
+  assert.deepEqual([r.ok, r.stderr], [true, ''])
+  const list = (root: string) => (readdirSync(root, { recursive: true }) as string[]).sort()
+  assert.deepEqual(list(to), list(from))
+  assert.equal(lstatSync(to).isDirectory(), true)
+  assert.equal(read(join(to, '많음', '폴더 11', '안', '99.txt')), '11/99')
+  assert.equal(statSync(join(to, '많음', '폴더 3', '안', '7.txt')).mtimeMs, 1e12)
+  assert.deepEqual(['도구.sh', '많음/읽기 전용.txt'].map(f => statSync(join(to, f)).mode & 0o777), [0o755, 0o444])
+  assert.equal(readlinkSync(join(to, '많음', '링크')), '../없는 곳')
+  // 복제한 파일을 고쳐도 원본은 그대로다
+  writeFileSync(join(to, '.숨김'), '사본')
+  assert.equal(read(join(from, '.숨김')), 'h')
+})
+
+test('읽기 전용 폴더도 새 폴더에는 쓸 수 있게 복제한다', async () => {
+  const from = join(base, '잠금'), to = join(base, '잠금 복제')
+  for (let f = 0; f < 1100; f++) write(join(from, '큰 폴더/안', `${f}.txt`), `${f}`)
+  write(join(from, '작은 폴더/안/a.txt'), 'a'); write(join(from, '열린 폴더/b.txt'), 'b')
+  const locked = ['큰 폴더/안', '작은 폴더/안', '작은 폴더']
+  for (const f of locked) chmodSync(join(from, f), 0o555)
+  try {
+    assert.deepEqual([(await run(CLONE_TREE, [from, to])).stderr, readdirSync(join(to, '큰 폴더/안')).length], ['', 1100])
+    for (const f of [...locked, '큰 폴더', '열린 폴더', '.']) write(join(to, f, '새 파일'), 'x')
+    assert.equal(read(join(to, '작은 폴더/안/a.txt')), 'a')
+    rmSync(to, { recursive: true })
+    assert.equal(statSync(join(from, '작은 폴더')).mode & 0o777, 0o555) // 원본의 권한은 그대로다
+  } finally { for (const f of locked.toReversed()) chmodSync(join(from, f), 0o755) }
+})
+
+test('읽지 못한 파일이 있으면 그 이름을 알리며 실패한다', async () => {
+  const from = join(base, '잠긴 폴더')
+  write(join(from, '안/비밀.txt'), 'x'); chmodSync(join(from, '안/비밀.txt'), 0)
+  const r = await run(CLONE_TREE, [from, join(base, '잠긴 복제')])
+  assert.equal(r.ok, false)
+  assert.match(r.stderr, /비밀\.txt: Permission denied/)
+})
+
+// ---------------- Library 를 가져올 곳 ----------------
+
+/** 프로젝트를 만든다. library 를 주면 그 내용이 든 Library 도 만든다 */
+function project(dir: string, library?: string, version = '6000.3.15f1'): string {
+  write(join(dir, 'Assets/A.cs'), 'a')
+  write(join(dir, 'Packages/manifest.json'), '{"dependencies":{"com.unity.pipeline":"1.2.0"}}')
+  write(join(dir, 'ProjectSettings/ProjectVersion.txt'), `m_EditorVersion: ${version}`)
+  write(join(dir, 'ProjectSettings/ProjectSettings.asset'), '  companyName: 회사\n  productName: 게임\n')
+  if (library) { write(join(dir, 'Library/ArtifactDB'), library); write(join(dir, 'Library/EditorUserBuildSettings.asset'), 'Android') }
+  return realpathSync(dir)
+}
+
+/** 슬롯을 만든다. 처음 켜기까지 끝난 것으로 둔다 */
+async function slotOf(name: string, source: string, imported = true) {
+  write(join(slotDir(name), 'slot.json'), JSON.stringify({ name, source, project: join(slotDir(name), 'project'), editorVersion: '6000.3.15f1', created: false }))
+  await makeCopy(name)
+  writeFileSync(join(slotDir(name), 'slot.json'), JSON.stringify({ ...loadSlot(name), imported }))
+  return loadSlot(name)
+}
+
+/** 새 슬롯이 Library 를 가져올 프로젝트 */
+async function chosen(source: string): Promise<string | undefined> {
+  const found = await findLibrary({ name: '새 슬롯', source, project: join(slotDir('새 슬롯'), 'project'), editorVersion: '', created: false })
+  found?.done()
+  return found?.project
+}
+
+test('처음 켜기까지 끝난 같은 프로젝트의 사본에서 가져온다', async () => {
+  const source = project(join(base, '게임'), '원본')
+  assert.equal(await chosen(source), source)
+  const first = await slotOf('첫째', source, false)
+  assert.equal(await chosen(source), source) // 아직 임포트가 끝나지 않았다
+  writeFileSync(join(slotDir('첫째'), 'slot.json'), JSON.stringify({ ...loadSlot('첫째'), imported: true }))
+  assert.equal(await chosen(source), first.project)
+  // 원본에서 플랫폼을 바꾸면 사본의 결과는 쓸 수 없다
+  write(join(source, 'Library/EditorUserBuildSettings.asset'), 'iOS')
+  assert.equal(await chosen(source), source)
+  write(join(source, 'Library/EditorUserBuildSettings.asset'), 'Android')
+  // Unity 버전을 올렸을 때도 마찬가지다
+  write(join(source, 'ProjectSettings/ProjectVersion.txt'), 'm_EditorVersion: 6000.4.11f1')
+  assert.equal(await chosen(source), source)
+  // 다른 프로젝트의 사본은 쓰지 않는다
+  assert.equal(await chosen(project(join(base, '다른 게임'), '다름')), join(base, '다른 게임'))
+})
+
+test('켜지 못했거나, 다른 Unity 로 만들었거나, 맞춘 지 오래된 사본에서는 가져오지 않는다', async () => {
+  const source = project(join(base, '고르기'), '원본')
+  const first = await slotOf('고르기 1', source)
+  const change = (patch: object) => writeFileSync(join(slotDir(first.name), 'slot.json'), JSON.stringify({ ...first, ...patch }))
+  assert.equal(await chosen(source), first.project)
+  change({ failed: { at: 1, title: '', hint: '', detail: '' } })
+  assert.equal(await chosen(source), source)
+  // 원본의 버전을 올리고 반영만 하면 파일의 버전은 같아도 Library 는 옛 Unity 가 만든 것이다
+  change({ editorVersion: '6000.3.1f1' })
+  assert.equal(await chosen(source), source)
+  change({})
+  const old = Date.now() / 1000 - 25 * 3600
+  utimesSync(join(slotDir(first.name), 'synced'), old, old)
+  assert.equal(await chosen(source), source)
+  // 원본에 Library 가 없으면 오래된 것이라도 처음부터 만드는 것보다 낫다
+  rmSync(join(source, 'Library'), { recursive: true })
+  assert.equal(await chosen(source), first.project)
+  // 켜져 있는데 응답이 없으면 임포트하는 중일 수 있다
+  const editor = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', first.project], { stdio: 'ignore' })
+  try {
+    change({ editorPid: editor.pid })
+    assert.equal(await chosen(source), undefined)
+  } finally { editor.kill() }
+})
+
+test('다른 사본에서 만들어도 코드와 패키지 버전은 원본을 따른다', async () => {
+  const source = project(join(base, '패키지'), '원본')
+  const lock = (deps: object) => JSON.stringify({ dependencies: deps })
+  write(join(source, 'Packages/packages-lock.json'), lock({ 'my.git': { hash: '옛 커밋' } }))
+  const first = await slotOf('패키지 1', source)
+  // 사본의 Unity 가 pipeline 을 더해 저장한 상태
+  writeFileSync(join(first.project, 'Packages/packages-lock.json'), lock({ 'my.git': { hash: '옛 커밋' }, 'com.unity.pipeline': { version: '1.2.0' }, 'pipeline.dep': { version: '1' } }))
+  writeFileSync(join(first.project, 'Library/ArtifactDB'), '사본에서 컴파일한 것')
+  writeFileSync(join(first.project, 'Assets/A.cs'), '사본에만 넣은 우회')
+  await later()
+  write(join(source, 'Packages/manifest.json'), '{"dependencies":{"com.unity.pipeline":"0.7.0","my.new":"1.0.0"}}')
+  write(join(source, 'Packages/packages-lock.json'), lock({ 'my.git': { hash: '새 커밋' }, 'com.unity.pipeline': { version: '0.7.0' } }))
+  const second = await slotOf('패키지 2', source)
+  assert.equal(read(join(second.project, 'Library/ArtifactDB')), '사본에서 컴파일한 것')
+  assert.equal(read(join(second.project, 'Assets/A.cs')), 'a')
+  assert.deepEqual(JSON.parse(read(join(second.project, 'Packages/manifest.json'))).dependencies, { 'com.unity.pipeline': '1.2.0', 'my.new': '1.0.0' })
+  const wanted = { 'my.git': { hash: '새 커밋' }, 'com.unity.pipeline': { version: '1.2.0' }, 'pipeline.dep': { version: '1' } }
+  assert.deepEqual(JSON.parse(read(join(second.project, 'Packages/packages-lock.json'))).dependencies, wanted)
+  // 이미 있던 사본에 반영할 때도 같다. 원본에서 바뀌지 않았으면 사본의 것을 그대로 둔다
+  const r = await syncSlot(loadSlot('패키지 1'), false)
+  assert.ok(r.changed.includes('Packages/packages-lock.json'))
+  assert.deepEqual(JSON.parse(read(join(first.project, 'Packages/packages-lock.json'))).dependencies, wanted)
+  writeFileSync(join(first.project, 'Packages/packages-lock.json'), lock({ ...wanted, 'com.unity.pipeline': { version: '1.2.0', depth: 0 } }))
+  assert.deepEqual((await syncSlot(loadSlot('패키지 1'), false)).changed, [])
+  // 원본이 사본보다 새 pipeline 을 쓰면 그 버전을 따른다. 프로젝트 코드가 새 버전에 맞춰져 있을 수 있다
+  await later()
+  write(join(source, 'Packages/manifest.json'), '{"dependencies":{"com.unity.pipeline":"1.10.0"}}')
+  write(join(source, 'Packages/packages-lock.json'), lock({ 'com.unity.pipeline': { version: '1.10.0' } }))
+  await syncSlot(loadSlot('패키지 1'), false)
+  for (const f of ['manifest.json', 'packages-lock.json']) assert.match(read(join(first.project, 'Packages', f)), /"com.unity.pipeline":\s*(\{\s*"version":\s*)?"1\.10\.0"/)
+})
+
+test('Library 를 가져오는 동안 그 사본을 지우면 끝날 때까지 기다린다', async () => {
+  const source = project(join(base, '읽는 중'), '원본')
+  const first = await slotOf('읽는 중 1', source)
+  const found = await findLibrary({ ...first, name: '새 슬롯' })
+  let gone = false
+  const removing = discardCopy('읽는 중 1').then(() => { gone = true })
+  await new Promise(r => setTimeout(r, 600))
+  assert.deepEqual([gone, existsSync(join(first.project, 'Library/ArtifactDB'))], [false, true])
+  // 기다리는 동안 고친 것도 남아야 한다
+  write(join(first.project, 'Assets/A.cs'), '기다리는 동안 고침')
+  found!.done()
+  await removing
+  assert.equal(existsSync(join(first.project, 'Library')), false)
+  assert.deepEqual((await makeCopy('읽는 중 1')).restored, ['Assets/A.cs'])
+  assert.equal(read(join(first.project, 'Assets/A.cs')), '기다리는 동안 고침')
+})
+
+test('Library 가 없는 git worktree 는 같은 저장소의 다른 작업 폴더에서 가져온다', async () => {
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...args], { cwd, stdio: 'pipe' })
+  const repo = join(base, '저장소'), main = project(join(repo, 'client'))
+  git(repo, 'init', '-q'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'a')
+  for (const n of ['작업 1', '작업 2']) git(repo, 'worktree', 'add', '-q', '--detach', join(base, n))
+  const [one, two] = ['작업 1', '작업 2'].map(n => join(base, n, 'client'))
+  assert.deepEqual([isLinkedWorktree(main), isLinkedWorktree(one)], [false, true])
+  assert.deepEqual(siblingProjects(one).sort(), [main, two].sort())
+  assert.deepEqual(siblingProjects(main).sort(), [one, two].sort())
+  assert.equal(await chosen(one), undefined) // 아무 데도 없으면 Unity 가 처음부터 만든다
+  project(main, '주 폴더')
+  assert.equal(await chosen(one), main)
+  const copy = await slotOf('주 폴더 사본', main)
+  assert.equal(await chosen(one), copy.project)
+  project(one, '작업 폴더')
+  assert.equal(await chosen(one), one)
+  // 다른 브랜치가 다른 Unity 버전이면 쓰지 않는다. 지운 작업 폴더의 기록은 무시한다
+  project(main, '주 폴더', '6000.4.11f1')
+  rmSync(join(base, '작업 1'), { recursive: true })
+  assert.equal(await chosen(two), undefined)
+  // 지원하지 않는 옛 버전인 브랜치가 있어도 열 수 있다
+  project(main, '주 폴더', '2022.3.62f2')
+  assert.equal(await chosen(two), undefined)
+  assert.deepEqual([siblingProjects(base), isLinkedWorktree(base)], [[], false])
+})
+
+// ---------------- 바뀐 곳만 반영 ----------------
+
+test('바뀐 파일이 모두 든 가장 안쪽 폴더만 훑는다', () => {
+  const source = join(base, '훑기/원본'), copy = join(base, '훑기/사본')
+  for (const root of [source, copy]) { write(join(root, 'Assets/A/B/x.cs'), 'x'); write(join(root, 'Assets/A/C/y.cs'), 'y') }
+  write(join(source, 'Assets/A/B/새 폴더/z.cs'), 'z')
+  const at = (...paths: string[]) => changedRoot({ source, project: copy }, 'Assets', paths)
+  assert.equal(at('Assets/A/B/x.cs'), 'Assets/A/B')
+  assert.equal(at('Assets/A/B/x.cs', 'Assets/A/C/y.cs'), 'Assets/A')
+  assert.equal(at('Assets/A/B/새 폴더/z.cs'), 'Assets/A/B') // 사본에 아직 없는 폴더
+  assert.equal(at('Assets/w.cs', 'Assets/A/B/x.cs'), 'Assets')
+})
+
+test('여러 곳에서 바뀌고, 지우고, 폴더가 새로 생기고, 권한만 바뀐 것도 모두 반영한다', async () => {
+  const source = project(join(base, '반영'), '원본')
+  for (const f of ['Assets/A/1.cs', 'Assets/A/지울 폴더/2.cs', 'Assets/B/3.sh', 'Packages/my.pkg/4.cs']) write(join(source, f), 'old')
+  const { project: copy } = await slotOf('반영', source)
+  await later()
+  write(join(source, 'Assets/A/1.cs'), 'new!')
+  rmSync(join(source, 'Assets/A/지울 폴더'), { recursive: true })
+  write(join(source, 'Assets/A/새/깊은/5.cs'), 'five')
+  chmodSync(join(source, 'Assets/B/3.sh'), 0o755)
+  write(join(source, 'Packages/my.pkg/4.cs'), 'four!')
+  const r = await syncSlot(loadSlot('반영'), false)
+  assert.deepEqual(r.changed.sort(), ['Assets/A/1.cs', 'Assets/A/새/깊은/5.cs', 'Assets/A/지울 폴더/2.cs', 'Assets/B/3.sh', 'Packages/my.pkg/4.cs'].sort())
+  assert.deepEqual([read(join(copy, 'Assets/A/1.cs')), read(join(copy, 'Assets/A/새/깊은/5.cs')), read(join(copy, 'Packages/my.pkg/4.cs'))], ['new!', 'five', 'four!'])
+  assert.equal(existsSync(join(copy, 'Assets/A/지울 폴더')), false)
+  assert.equal(statSync(join(copy, 'Assets/B/3.sh')).mode & 0o777, 0o755)
+  assert.deepEqual((await syncSlot(loadSlot('반영'), false)).touched, [])
+})

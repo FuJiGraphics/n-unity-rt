@@ -9,7 +9,7 @@ const slot: Slot = { name: 's', source: '/a', project: '/b', editorVersion: '600
 const state = (o: Partial<AgentState> = {}): AgentState => ({
   slot: 's', pid: 1, instance: 'i', unity: '', isPlaying: false, willPlay: false, isPaused: false, isCompiling: false, isUpdating: false,
   isResolving: false, resolveError: null, refreshes: 0, refreshCompiling: false, compileFailed: false, compileErrors: [], activity: 'loaded', activityAgeMs: 9999,
-  fast: false, playedAt: 0, frame: 1, scene: '', cameras: 1, muted: true, width: 1, height: 1, screenError: null, commandError: null, deviceIdError: null, tickAgeMs: 10, shownFrame: 1, streams: 0, ...o,
+  fast: false, playedAt: 0, frame: 1, scene: '', cameras: 1, muted: true, width: 1, height: 1, screenError: null, commandError: null, deviceIdError: null, tickAgeMs: 10, shownFrame: 1, speed: 1, errors: 0, streams: 0, ...o,
 })
 const input = (o: Partial<Inputs> = {}): Inputs => ({ slot, editorAlive: true, starterAlive: false, reply: { kind: 'ok', state: state() }, last: state(), syncing: false, wantPlay: false, wantStop: false, refusedMs: 0, ...o })
 const ok = (o: Partial<AgentState>) => ({ kind: 'ok' as const, state: state(o) })
