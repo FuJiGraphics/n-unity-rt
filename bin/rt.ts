@@ -27,7 +27,7 @@ const USAGE = `사용법: unity-rt <명령> [슬롯] [인자]
   protect, unprotect                   삭제 방지 켜기, 끄기. 켠 포크는 자동 정리와 clean, close 가 지우지 않는다
   restart                              Unity 를 껐다 켜기. 무한 루프 등으로 멈췄을 때 쓴다. 원본의 최신 코드를 반영하고 포크에서 고친 파일은 둔다
   status, list                         상태, 모든 슬롯
-  doctor [프로젝트 폴더]                이 프로젝트의 Unity 버전이 깔려 있는지 (JSON)
+  doctor [프로젝트 폴더]               이 프로젝트의 Unity 버전이 깔려 있는지 (JSON)
   cheats [--json], cheat '묶음/이름' [값]
                                        게임에 있는 치트(SRDebugger) 목록 보기, 실행. 값이 있는 치트는 값을 주면 바꾸고 안 주면 지금 값을 본다
   profile [프로젝트 폴더] [--path | --hook]
@@ -329,7 +329,7 @@ async function open(p: Parsed): Promise<void> {
   const hook = playHookFile(source)
   if (hook) out(`시작 훅: ${hook} (게임이 실행 중인 동안 스스로 불림)`)
   else {
-    // 방치형 게임은 조작이 없으면 절전 화면이 게임을 덮는다. 포크은 아무도 손을 대지 않는다
+    // 방치형 게임은 조작이 없으면 절전 화면이 게임을 덮는다. 포크는 아무도 손을 대지 않는다
     const saver = await powerSaveFiles(source).catch(() => [])
     if (saver.length > 0) out(`[rt] 절전 모드로 보이는 코드가 있음: ${saver.join(', ')}\n  조작이 없으면 절전 화면이 게임을 덮어 포크에서는 그 화면만 보게 됨. 시작 훅에서 끄기를 권함 (skills/unity-rt/references/boot.md 의 "시작 훅"). 훅 위치: unity-rt profile --hook`)
   }

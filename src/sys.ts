@@ -134,7 +134,7 @@ export async function findSession(): Promise<(ProcessId & { name: string }) | un
   const all = WINDOWS ? await processes() : []
   const infoOf = async (pid: number) => WINDOWS ? windowsInfo(all.find(p => p.pid === pid)) : processInfo(pid)
   // 앱(Phalanx)이 정해 준 세션. 앱은 대화마다 AI 프로세스를 따로 띄우고 버튼으로도 명령을 실행한다.
-  // 정해 주지 않으면 대화마다 다른 세션이 돼 서로의 게임을 쓰지 못하고 포크을 새로 만든다
+  // 정해 주지 않으면 대화마다 다른 세션이 돼 서로의 게임을 쓰지 못하고 포크를 새로 만든다
   const given = Number(process.env.UNITY_RT_SESSION_PID)
   if (given > 0) {
     const info = await infoOf(given)

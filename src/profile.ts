@@ -26,7 +26,7 @@ export function readProfile(source: string): string | undefined {
 /**
  * [시작 훅을 둘 수 있는 곳]
  * - 프로필 옆에 둔다. 게임이 실행 중인 동안 포크 Unity 가 스스로 부르는 C# 코드다 (game.ts armPlayHook)
- * - 포크은 아무도 손을 대지 않는다. 절전 모드처럼 조작이 없으면 화면을 덮는 것, 매번 손으로 넘겨야 하는 것을 여기서 끈다
+ * - 포크는 아무도 손을 대지 않는다. 절전 모드처럼 조작이 없으면 화면을 덮는 것, 매번 손으로 넘겨야 하는 것을 여기서 끈다
  */
 export function playHookPlaces(source: string): string[] {
   return [join(source, '.unity-rt', 'on-play.cs'), join(RT_HOME, 'profiles', `${baseName(source)}.on-play.cs`)]
