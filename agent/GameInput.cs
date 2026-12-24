@@ -3,7 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using Unity.Collections;
 using UnityEditor;
@@ -41,7 +40,7 @@ namespace UnityRt
         }
 
         // 끌면 옛 입력의 Mouse X, Mouse Y 축도 움직이는지
-        public static bool AxesMove { get { return LegacyMouse.On || !Legacy; } }
+        public static bool AxesMove { get { return LegacyInput.On || !Legacy; } }
 
         static Vector2 _at;
 
@@ -59,8 +58,8 @@ namespace UnityRt
             _at = at;
             if (Legacy)
             {
-                if (button != 1 || (moved != Vector2.zero && LegacyMouse.On)) LegacyMouse.Set(button != 1 ? at : (Vector2?)null, moved, 0);
-                if (button == 2 && phase != Phase.Move) LegacyKeys.Set(KeyCode.Mouse1, phase == Phase.Down);
+                if (button != 1 || (moved != Vector2.zero && LegacyInput.On)) LegacyInput.Mouse(button != 1 ? at : (Vector2?)null, moved, 0);
+                if (button == 2 && phase != Phase.Move) LegacyInput.Key(KeyCode.Mouse1, phase == Phase.Down);
             }
             if (InputPackage.On) InputPackage.Mouse(at, moved, phase == Phase.Up ? 0 : button, 0);
         }
@@ -69,7 +68,7 @@ namespace UnityRt
         public static void Scroll(Vector2 at, int notch)
         {
             _at = at;
-            if (Legacy) LegacyMouse.Set(at, Vector2.zero, notch);
+            if (Legacy) LegacyInput.Mouse(at, Vector2.zero, notch);
             if (InputPackage.On) InputPackage.Mouse(at, Vector2.zero, 0, notch);
         }
 
@@ -78,7 +77,7 @@ namespace UnityRt
         {
             bool legacy = Legacy;
             if (InputPackage.On) InputPackage.Keyboard(down ? keys : new KeyCode[0], legacy);
-            if (legacy) foreach (var k in keys) LegacyKeys.Set(k, down);
+            if (legacy) foreach (var k in keys) LegacyInput.Key(k, down);
         }
 
         // 두 입력 방식에서 이름이 다른 키와 줄여 쓴 이름. KeyCode 이름으로 바꾼다
@@ -184,96 +183,72 @@ namespace UnityRt
         }
 
         /// <summary>
-        /// [옛 Input Manager 의 마우스 위치, 이동량, 휠]
-        /// - 이동량은 Mouse X, Mouse Y 축이 읽는다. SimulateTouch 는 넣지 않는다
-        /// - 넣는 함수가 없어 입력 상태를 저장한 것을 고쳐 되돌린다. 끝에서 20바이트 앞이 위치, 36바이트 앞이 이동량과 휠이다 (2022.3, 6000.3, 6000.4, 6000.6 실측).
-        ///   이동량과 휠은 한 프레임 뒤에 Unity 가 지운다
+        /// [옛 Input Manager]
+        /// - 넣는 함수가 없어 입력 상태를 저장한 것을 고쳐 되돌린다. 이동량과 휠은 한 프레임 뒤에 Unity 가 지운다
+        /// - 저장한 상태는 누르고 있는 키, 이번 프레임에 누른 키, 이번 프레임에 뗀 키, 이동량과 휠(16바이트), 마우스 위치(12바이트), 다른 값(8바이트) 순서로 끝난다 (6000.3, 6000.4, 6000.6 실측).
+        ///   이동량은 Mouse X, Mouse Y 축이 읽는다. SimulateTouch 는 넣지 않는다
+        /// - 에디터 업데이트에서 불러야 한다. 게임 프레임 안에서 부르면 뗀 것이 그 프레임 끝에 지워져 GetKeyUp 이 오지 않는다 (실측)
         /// - Unity 가 없앨 예정이라고 밝힌 API 다. 없는 버전에서도 나머지는 되도록 이름으로 찾는다
         /// </summary>
-        static class LegacyMouse
+        static class LegacyInput
         {
+            const int Position = 20, Motion = 36;
+
             static readonly Type State = Type.GetType("UnityEngine.ClusterSerialization, UnityEngine.ClusterRendererModule");
             static readonly MethodInfo Save = State?.GetMethod("SaveInputManagerState"), Restore = State?.GetMethod("RestoreInputManagerState");
 
             public static bool On { get { return Save != null && Restore != null; } }
 
             // at 이 null 이면 위치는 그대로 둔다
-            public static void Set(Vector2? at, Vector2 moved, int notch)
+            public static void Mouse(Vector2? at, Vector2 moved, int notch)
             {
                 if (!On) throw new MissingMemberException("Unity " + Application.unityVersion + " 에서는 옛 Input Manager 에 왼쪽 누르기 말고 다른 마우스 입력을 보낼 수 없음. 그 입력으로 바뀌는 값을 eval 로 바꾸기");
-                using (var state = new NativeArray<byte>(1 << 16, Allocator.Temp))
+                bool known = Edit((state, size) =>
                 {
-                    int size = (int)Save.Invoke(null, new object[] { state });
-                    var known = state.ReinterpretLoad<Vector2>(size - 20) == (Vector2)Input.mousePosition;
-                    if (at != null) state.ReinterpretStore(size - 20, at.Value);
+                    if (state.ReinterpretLoad<Vector2>(size - Position) != (Vector2)Input.mousePosition) return false;
+                    if (at != null) state.ReinterpretStore(size - Position, at.Value);
                     // 옛 입력은 1픽셀을 0.5로 센다. 여기에 축의 Sensitivity 가 곱해진다
-                    state.ReinterpretStore(size - 36, state.ReinterpretLoad<Vector4>(size - 36) + new Vector4(moved.x / 2, moved.y / 2, 0, notch));
-                    if (known) Restore.Invoke(null, new object[] { state.GetSubArray(0, size) });
-                    // 마우스가 0,0 에 있으면 넣기 전에는 형식이 달라도 알 수 없다
-                    if (!known || (at != null && (Vector2)Input.mousePosition != at.Value)) throw new MissingMemberException("Unity " + Application.unityVersion + " 은 옛 입력 상태의 형식이 달라 마우스를 움직일 수 없음");
-                }
-            }
-        }
-
-        /// <summary>
-        /// [옛 Input Manager 의 키]
-        /// - C# 에서 부를 수 있는 함수가 없다. 에디터 실행 파일의 심볼 표에서 C++ 함수를 찾아 부른다. 심볼 이름에 인자 형식까지 들어 있어 형식이 다른 함수를 부를 일은 없다
-        /// - 에디터 업데이트에서 불러야 한다. 게임 프레임 안에서 부르면 뗀 것이 그 프레임 끝에 지워져 GetKeyUp 이 오지 않는다 (실측)
-        /// </summary>
-        static unsafe class LegacyKeys
-        {
-            [DllImport("/usr/lib/libSystem.B.dylib")] static extern byte* _dyld_get_image_header(uint image);
-            [DllImport("/usr/lib/libSystem.B.dylib")] static extern long _dyld_get_image_vmaddr_slide(uint image);
-
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate IntPtr GetManager();
-            [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void SetKeyState(IntPtr manager, int key, [MarshalAs(UnmanagedType.I1)] bool down);
-
-            static GetManager _manager;
-            static SetKeyState _set;
-
-            public static void Set(KeyCode key, bool down)
-            {
-                if (_set == null)
-                {
-                    IntPtr manager = Find("__Z15GetInputManagerv"), set = Find("__ZN12InputManager11SetKeyStateEib");
-                    if (manager == IntPtr.Zero || set == IntPtr.Zero) throw new MissingMemberException("Unity " + Application.unityVersion + " 에서는 옛 Input Manager 에 키를 보낼 수 없음. 키를 눌렀을 때 부르는 게임 함수를 eval 로 부르기");
-                    _manager = Marshal.GetDelegateForFunctionPointer<GetManager>(manager);
-                    _set = Marshal.GetDelegateForFunctionPointer<SetKeyState>(set);
-                }
-                _set(_manager(), (int)key, down);
+                    state.ReinterpretStore(size - Motion, state.ReinterpretLoad<Vector4>(size - Motion) + new Vector4(moved.x / 2, moved.y / 2, 0, notch));
+                    return true;
+                });
+                // 마우스가 0,0 에 있으면 넣기 전에는 형식이 달라도 알 수 없다
+                if (!known || (at != null && (Vector2)Input.mousePosition != at.Value)) throw new MissingMemberException("Unity " + Application.unityVersion + " 은 옛 입력 상태의 형식이 달라 마우스를 움직일 수 없음");
             }
 
             /// <summary>
-            /// [심볼 찾기]
-            /// - 메모리에 올라온 실행 파일(Mach-O, 64비트)의 심볼 표를 읽는다. 처음 한 번 0.4초쯤 걸린다 (실측)
-            /// - 반환값: 함수 주소. 없으면 0
+            /// [키 누르기, 떼기]
+            /// - 키 목록 셋은 크기가 같고, 앞에 비트 수와 바이트 수가 4바이트씩 있다. 키 하나가 비트 하나다. 셋 다 이 형식일 때만 고친다
             /// </summary>
-            static IntPtr Find(string symbol)
+            public static void Key(KeyCode key, bool down)
             {
-                const uint SymbolTable = 0x2, Segment = 0x19, Debug = 0xe0;
-                byte* header = _dyld_get_image_header(0);
-                long slide = _dyld_get_image_vmaddr_slide(0);
-                byte* command = header + 32, table = null;
-                byte* linkEdit = null;
-                for (uint i = 0, count = *(uint*)(header + 16); i < count; i++, command += *(uint*)(command + 4))
+                bool known = On && Edit((state, size) =>
                 {
-                    if (*(uint*)command == SymbolTable) table = command;
-                    // __LINKEDIT 의 메모리 주소에서 파일 안의 위치를 빼면 파일 기준 위치를 주소로 바꿀 수 있다
-                    if (*(uint*)command == Segment && Marshal.PtrToStringAnsi((IntPtr)(command + 8)) == "__LINKEDIT") linkEdit = (byte*)(*(long*)(command + 24) - *(long*)(command + 40) + slide);
-                }
-                if (table == null || linkEdit == null) return IntPtr.Zero;
-                byte* symbols = linkEdit + *(uint*)(table + 8), names = linkEdit + *(uint*)(table + 16);
-                var wanted = System.Text.Encoding.ASCII.GetBytes(symbol + "\0");
-                for (uint i = 0, count = *(uint*)(table + 12); i < count; i++, symbols += 16)
+                    int bytes = Enumerable.Range(1, 64).Select(words => words * 4).FirstOrDefault(n => Enumerable.Range(1, 3).All(i =>
+                    {
+                        int head = size - Motion - (n + 8) * i, bits = head < 0 ? 0 : state.ReinterpretLoad<int>(head);
+                        return bits > (int)key && bits <= n * 8 && bits > (n - 4) * 8 && state.ReinterpretLoad<int>(head + 4) == n;
+                    }));
+                    if (bytes == 0) return false;
+                    int up = size - Motion - bytes + (int)key / 8, pressed = up - bytes - 8, held = pressed - bytes - 8;
+                    byte bit = (byte)(1 << ((int)key % 8));
+                    if (((state[held] & bit) != 0) == down) return true;
+                    state[held] ^= bit;
+                    state[down ? pressed : up] |= bit;
+                    return true;
+                });
+                if (!known || Input.GetKey(key) != down) throw new MissingMemberException("Unity " + Application.unityVersion + " 에서는 옛 Input Manager 에 키를 보낼 수 없음. 키를 눌렀을 때 부르는 게임 함수를 eval 로 부르기");
+            }
+
+            // change: 상태와 그 크기를 받아 고친다. 모르는 형식이면 false 를 돌려주고, 그때는 되돌리지 않는다
+            static bool Edit(Func<NativeArray<byte>, int, bool> change)
+            {
+                using (var state = new NativeArray<byte>(1 << 16, Allocator.Temp))
                 {
-                    long address = *(long*)(symbols + 8);
-                    if (address == 0 || (symbols[4] & Debug) != 0) continue;
-                    byte* name = names + *(uint*)symbols;
-                    int at = 0;
-                    while (at < wanted.Length && name[at] == wanted[at]) at++;
-                    if (at == wanted.Length) return (IntPtr)(address + slide);
+                    int size = (int)Save.Invoke(null, new object[] { state });
+                    if (!change(state, size)) return false;
+                    Restore.Invoke(null, new object[] { state.GetSubArray(0, size) });
+                    return true;
                 }
-                return IntPtr.Zero;
             }
         }
     }
