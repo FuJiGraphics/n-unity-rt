@@ -8,6 +8,17 @@
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20(beta)-lightgrey" alt="macOS 지원, Windows 베타">
 </p>
 
+<p align="center"><b>기여자</b></p>
+
+<table align="center">
+  <tr>
+    <td align="center">
+      <a href="https://github.com/cookapps-jhhwang"><img src="https://avatars.githubusercontent.com/u/307880645?s=128&v=4" width="64" height="64" alt="황준혁 프로필 사진"><br><b>황준혁</b></a><br>
+      <sub>Unity CLI 없이 실행, 프로젝트 프로필, 시작 훅, 치트 (<a href="https://github.com/FuJiGraphics/n-unity-rt/pull/1">#1</a>)</sub>
+    </td>
+  </tr>
+</table>
+
 <p align="center">
   <img src="docs/demo.gif" alt="Unity 인스턴스 3개에서 상점, 치명타, 전투 종료를 병렬로 디버깅하는 데모" width="800">
   <br><sub>Unity 인스턴스 3개를 병렬로 디버깅하는 데모 (실제 속도, AI 응답 시간 제외, 버그는 데모용으로 넣은 것)</sub>
@@ -46,8 +57,8 @@ codex plugin add unity-rt@unity-rt
 
 - macOS (Apple Silicon에서 테스트) 또는 Windows 10, 11 64비트 (베타, [Windows에서 다른 점](#windows))
 - Unity 6 이상 (6000.3, 6000.4, 6000.6에서 테스트)
-- [Unity CLI](https://docs.unity.com/en-us/unity-cli/use-unity-cli)
 - Node.js 22.18 이상
+- (선택) [Unity CLI](https://docs.unity.com/en-us/unity-cli/use-unity-cli): `unity-rt unity` 명령을 쓸 때만 필요합니다
 
 ## 사용법
 
