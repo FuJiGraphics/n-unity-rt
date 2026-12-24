@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "unity-rt",
-  "description": "Unity runtime debugging with a live shared view, run in an isolated copy of the project.",
+  "description": "Parallel Unity runtime debugging in the background, without interrupting your open editor.",
   "owner": {
     "name": "FuJiGraphics",
     "url": "https://github.com/FuJiGraphics"
@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "unity-rt",
-      "description": "Test and debug a Unity 6 game in isolated background copies: press buttons, fast-forward, pause on conditions, inspect runtime values, run several copies at once, and watch it live with the user.",
+      "description": "Debug a Unity 6 game in the background without interrupting your open editor: run several headless copies in parallel, reproduce bugs, pause on the exact frame, inspect runtime values, and re-check fixes in seconds.",
       "source": "./",
       "category": "development"
     }

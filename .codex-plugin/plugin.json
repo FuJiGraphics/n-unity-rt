@@ -1,7 +1,7 @@
 {
   "name": "unity-rt",
   "version": "0.5.0",
-  "description": "Test and debug a Unity 6 game in isolated background copies: press buttons, fast-forward, pause on conditions, inspect runtime values, run several copies at once, and watch it live with the user.",
+  "description": "Debug a Unity 6 game in the background without interrupting your open editor: run several headless copies in parallel, reproduce bugs, pause on the exact frame, inspect runtime values, and re-check fixes in seconds.",
   "author": {
     "name": "FuJiGraphics",
     "url": "https://github.com/FuJiGraphics"
@@ -13,7 +13,7 @@
   "skills": "./skills/",
   "interface": {
     "displayName": "unity-rt",
-    "shortDescription": "Unity runtime debugging in an isolated copy with a live shared view.",
+    "shortDescription": "Parallel Unity debugging in the background, without interrupting your editor.",
     "developerName": "FuJiGraphics",
     "category": "Developer Tools"
   }

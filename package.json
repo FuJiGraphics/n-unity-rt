@@ -1,7 +1,7 @@
 {
   "name": "unity-rt",
   "version": "0.5.0",
-  "description": "AI 와 사람이 함께 보는 Unity 런타임 디버깅 도구",
+  "description": "작업 중인 에디터를 방해하지 않고 Unity 게임을 뒤에서 여러 개 동시에 디버깅하는 도구",
   "type": "module",
   "bin": { "unity-rt": "bin/unity-rt" },
   "scripts": {
