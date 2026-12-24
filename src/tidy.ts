@@ -6,36 +6,31 @@
 // - 화면 서버가 이미 끝난 것은 다음에 Unity 를 켤 때 지운다 (tidy)
 // - 사본에서 고친 파일은 지우기 전에 항상 보관한다
 import { createHash } from 'node:crypto'
-import { spawn } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { ROOT, RT_HOME, writeAtomic } from './files.ts'
+import { moveToTrash, removePath, ROOT, RT_HOME, TRASH, WINDOWS, writeAtomic } from './files.ts'
 import { COPY_MS, copyExpired, copyLife, isBusy, liveOwners, waitReaders } from './life.ts'
 import { findLibrary } from './library.ts'
 import { backupFiles, copyEdits, copyFiles, createCopy, EDITS, isProtected, loadSlot, notFolderAbove, setKept, type Slot, slotDir, slotExists, slotNames, sourceChanges, tryLockSlot, updateSlot } from './slot.ts'
-import { homeDir } from './home.ts'
-import { findSession, isAlive } from './sys.ts'
-import { stopViewer, viewerAlive } from './view.ts'
+import { cacheFolder } from './home.ts'
+import { findSession, isAlive, startDetached } from './sys.ts'
+import { stopViewer, viewerAlive, viewerLog } from './view.ts'
 
-// 큰 프로젝트는 지우는 데 오래 걸린다. 여기로 옮긴 뒤 뒤에서 지운다
-const TRASH = join(RT_HOME, 'trash')
 const EDITS_KEEP_MS = 14 * 24 * 3600_000
 
 // ---------------- 지우기 ----------------
 
-function moveToTrash(path: string): void {
-  mkdirSync(TRASH, { recursive: true })
-  renameSync(path, join(TRASH, `${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`))
-}
-
 /**
  * [옮겨 둔 폴더 지우기]
- * - 별도 프로세스가 하나씩 지운다. 이 프로세스가 끝나도 이어진다. 중간에 끊긴 것은 다음에 지운다
+ * - 별도 프로세스가 지운다. 이 프로세스가 끝나도 이어진다. 중간에 끊겼거나 다른 프로그램이 쓰고 있어 못 지운 것은 다음에 지운다
  */
-export function emptyTrash(): void {
+export async function emptyTrash(): Promise<void> {
   const left = existsSync(TRASH) ? readdirSync(TRASH).map(d => join(TRASH, d)) : []
+  if (left.length === 0) return
+  if (WINDOWS) await startDetached(process.execPath, ['-e', 'Promise.allSettled(process.argv.slice(1).map(d => require("fs").promises.rm(d, { recursive: true, force: true, maxRetries: 5 })))', ...left])
   // 읽기 전용 폴더 안의 것은 권한을 더한 뒤에 지워진다
-  if (left.length > 0) spawn('sh', ['-c', 'rm -rf "$@" || { chmod -R u+w "$@"; rm -rf "$@"; }', 'sh', ...left], { detached: true, stdio: 'ignore' }).unref()
+  else await startDetached('sh', ['-c', 'rm -rf "$@" || { chmod -R u+w "$@"; rm -rf "$@"; }', 'sh', ...left])
 }
 
 // 사본을 지우는 동안 고친 파일을 두는 곳
@@ -64,14 +59,15 @@ export async function discardCopy(name: string): Promise<void> {
   // 기다리는 동안 고친 파일까지 보관하도록 먼저 기다린다
   await waitReaders(name)
   const edits = await copyEdits(slot)
-  rmSync(savedDir(name), { recursive: true, force: true })
+  removePath(savedDir(name))
   await copyFiles(edits, slot.project, savedDir(name))
   const changed = sourceChanges(slot)
   // 보관하는 사이 삭제 방지를 켰을 수 있다. 여기부터 옮길 때까지는 끊기지 않는다
   assertRemovable(name)
   writeAtomic(savedFile(name), JSON.stringify(edits.map((path): Saved => ({ path, original: changed(path) ? 'changed' : originalHash(slot, path) }))))
-  updateSlot(name, { created: false, imported: undefined, lastStartMs: undefined })
+  // Windows 에서는 다른 프로그램이 사본의 파일을 열고 있으면 실패한다. 그때는 사본이 있는 채로 둔다
   moveToTrash(slot.project)
+  updateSlot(name, { created: false, imported: undefined, lastStartMs: undefined })
   writeFileSync(slot.project, `쓰지 않아 지운 사본. 다시 만들기: unity-rt open ${name}\n고친 파일은 그대로 다시 들어감\n`)
 }
 
@@ -81,12 +77,12 @@ export async function discardCopy(name: string): Promise<void> {
  *   1. 그사이 원본이 바뀐 파일. 넣으면 원본의 새 코드를 옛 코드로 가린다
  *   2. 심볼릭 링크 폴더 안의 파일. 쓰면 원본이 바뀐다
  *   3. 같은 이름의 파일과 폴더가 바뀐 것
- * - 반환값: 다시 넣은 파일, 사본 안에 남은 심볼릭 링크
+ * - 반환값: 다시 넣은 파일, 알려 줄 주의할 점
  */
-export async function makeCopy(name: string): Promise<{ restored: string[], links: string[] }> {
+export async function makeCopy(name: string): Promise<{ restored: string[], warnings: string[] }> {
   const slot = loadSlot(name), saved = readSaved(name), library = await findLibrary(slot)
-  let links: string[]
-  try { links = await createCopy(slot, library) } finally { library?.done() }
+  let warnings: string[]
+  try { warnings = await createCopy(slot, library) } finally { library?.done() }
   const blocked = (path: string) => notFolderAbove(slot.project, path) || lstatSync(join(slot.project, path), { throwIfNoEntry: false })?.isDirectory()
   const missing = saved.filter(s => blocked(s.path) || originalHash(slot, s.path) !== s.original).map(s => s.path)
   const restored = saved.map(s => s.path).filter(p => !missing.includes(p))
@@ -97,7 +93,7 @@ export async function makeCopy(name: string): Promise<{ restored: string[], link
   const { paths = [], backups = [] } = slot.leftOut ?? {}
   updateSlot(name, { created: true, imported: undefined, ...backup ? { leftOut: { paths: [...new Set([...paths, ...missing])], backups: [...backups, backup] } } : {} })
   clearSaved(name)
-  return { restored, links }
+  return { restored, warnings }
 }
 
 /**
@@ -111,8 +107,8 @@ export async function archiveSaved(name: string): Promise<string | undefined> {
 }
 
 function clearSaved(name: string): void {
-  rmSync(savedFile(name), { force: true })
-  rmSync(savedDir(name), { recursive: true, force: true })
+  removePath(savedFile(name))
+  removePath(savedDir(name))
 }
 
 export function assertRemovable(name: string): void {
@@ -138,9 +134,12 @@ export async function removeSlot(name: string): Promise<string | undefined> {
   // 보관하는 사이 화면에서 삭제 방지를 켰을 수 있다
   assertRemovable(name)
   moveToTrash(slotDir(name))
+  removePath(viewerLog(name))
   // 내려받은 에셋 번들 등 다시 만들 수 있고 큰 것만 지운다
-  const caches = join(homeDir(name), 'Library', 'Caches')
-  if (existsSync(caches)) moveToTrash(caches)
+  const caches = cacheFolder(slot)
+  // Windows 에서는 RT_HOME 과 다른 디스크에 있을 수 있어 옮기지 못한다
+  if (WINDOWS) await rm(caches, { recursive: true, force: true, maxRetries: 5 })
+  else if (existsSync(caches)) moveToTrash(caches)
   return backup
 }
 
@@ -193,7 +192,7 @@ export async function tidy(now: boolean): Promise<Tidied[]> {
     const r = await tidySlot(name, now)
     if (r) done.push(r)
   }
-  emptyTrash()
+  await emptyTrash()
   clearOldEdits()
   return done
 }
@@ -205,14 +204,15 @@ export async function tidy(now: boolean): Promise<Tidied[]> {
  */
 function clearOldEdits(): void {
   const folders = (dir: string) => existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory()).map(e => join(dir, e.name)) : []
-  for (const d of folders(EDITS).flatMap(folders)) if (Date.now() - (statSync(d, { throwIfNoEntry: false })?.ctimeMs ?? Infinity) > EDITS_KEEP_MS) rmSync(d, { recursive: true, force: true })
+  for (const d of folders(EDITS).flatMap(folders)) if (Date.now() - (statSync(d, { throwIfNoEntry: false })?.ctimeMs ?? Infinity) > EDITS_KEEP_MS) removePath(d)
 }
 
 /**
  * [뒤에서 정리]
  * - Unity 를 켤 때마다 부른다. 켜는 것을 늦추지 않게 별도 프로세스로 실행한다
  */
-export function tidyInBackground(): void {
-  const log = openSync(join(RT_HOME, 'tidy.log'), 'w')
-  spawn(process.execPath, [join(ROOT, 'bin', 'rt.ts'), 'tidy'], { detached: true, stdio: ['ignore', log, log] }).unref()
+export async function tidyInBackground(): Promise<void> {
+  const log = join(RT_HOME, 'tidy.log')
+  writeFileSync(log, '')
+  await startDetached(process.execPath, [join(ROOT, 'bin', 'rt.ts'), 'tidy'], { log })
 }

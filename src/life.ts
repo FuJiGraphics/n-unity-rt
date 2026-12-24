@@ -4,10 +4,10 @@
 //   1. 20분 동안 쓰지 않거나, 슬롯을 쓴 AI 세션이 모두 끝남: 에디터를 끈다. 뷰어는 남아 꺼진 이유와 다시 켜기를 보여 준다
 //   2. 마지막으로 쓰고 2시간이 지남: 남겨 둘 사본이 아니면 지운다 (copyLife, tidy.ts). 쓰던 세션도 끝났으면 뷰어도 끝난다
 // - 뷰어가 비정상 종료되면 에디터 안 에이전트가 요청이 끊긴 것을 보고 에디터를 스스로 끈다 (agent/RtAgent.cs)
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { askAgent, isCalm } from './agent.ts'
-import { isNewer, readIfExists, VERSION } from './files.ts'
+import { isNewer, readIfExists, removePath, VERSION, WINDOWS } from './files.ts'
 import { begin } from './recent.ts'
 import { baseName, editorExitReason, isProtected, lastUsed, launchEditor, loadSlot, lockSlot, markUsed, pipelineReady, sameSource, type Slot, slotDir, slotExists, slotNames, slotsToReuse, stopEditor, stopHelpers, updateSlot, verifySlotPorts } from './slot.ts'
 import { currentProcess, findSession, isAlive, isSameProcess, type ProcessId, run, sleep } from './sys.ts'
@@ -79,11 +79,11 @@ export async function usedByOthers(name: string): Promise<boolean> {
 export async function claim(name: string): Promise<void> {
   markUsed(name)
   const live = new Set((await alive(name, 'owners')).map(o => o.file))
-  for (const o of readProcs(name, 'owners')) if (!live.has(o.file)) rmSync(o.file, { force: true })
+  for (const o of readProcs(name, 'owners')) if (!live.has(o.file)) removePath(o.file)
   const session = await findSession()
   if (!session) return
   // 새로 쓰기 시작한 세션에는 화면을 열라는 안내를 다시 한다 (offerViewer)
-  if (!live.has(join(procDir(name, 'owners'), String(session.pid)))) rmSync(join(slotDir(name), 'hinted'), { force: true })
+  if (!live.has(join(procDir(name, 'owners'), String(session.pid)))) removePath(join(slotDir(name), 'hinted'))
   writeProc(name, 'owners', session)
 }
 
@@ -93,7 +93,7 @@ export async function claim(name: string): Promise<void> {
  */
 export async function release(name: string): Promise<void> {
   const session = await findSession()
-  if (session) rmSync(join(procDir(name, 'owners'), String(session.pid)), { force: true })
+  if (session) removePath(join(procDir(name, 'owners'), String(session.pid)))
 }
 
 /**
@@ -103,7 +103,7 @@ export async function release(name: string): Promise<void> {
  */
 export async function markBusy(name: string): Promise<() => void> {
   const file = writeProc(name, 'busy', await currentProcess())
-  return () => rmSync(file, { force: true })
+  return () => removePath(file)
 }
 
 export async function isBusy(name: string): Promise<boolean> {
@@ -117,7 +117,7 @@ export async function isBusy(name: string): Promise<boolean> {
  */
 export async function markReading(name: string): Promise<() => void> {
   const file = writeProc(name, 'readers', await currentProcess())
-  return () => rmSync(file, { force: true })
+  return () => removePath(file)
 }
 
 // 사본을 지우거나, 원본을 반영하거나, Unity 를 켜기 전에 잠금 안에서 부른다. 잠금이 있는 동안에는 새로 읽기 시작하지 못한다
@@ -182,15 +182,15 @@ async function openEditor(name: string, already: boolean, log: (s: string) => vo
   let slot = step(already ? 'Unity 준비 중' : 'Unity 여는 중')
   const copied = !slot.created
   const end = begin(name, who, 'open', 'Unity 열기')
-  rmSync(join(slotDir(name), 'opened'), { force: true })
-  tidyInBackground()
+  removePath(join(slotDir(name), 'opened'))
+  await tidyInBackground()
   try {
     log(`[rt] ${name} 여는 중${slot.lastStartMs ? ` (지난번 ${Math.round(slot.lastStartMs / 1000)}초)` : ''}. 화면: ${viewerUrl(slot)}`)
     if (!slot.created) {
       step('프로젝트 복사 중')
-      const { restored, links } = await makeCopy(name)
+      const { restored, warnings } = await makeCopy(name)
       if (restored.length > 0) log(`[rt] 사본을 새로 만들면서 전에 고친 파일 ${restored.length}개를 다시 넣음: ${restored.slice(0, 10).join(', ')}`)
-      if (links.length > 0) log(`[rt] 주의: 심볼릭 링크라 원본과 같은 파일이므로 사본에서도 고치면 안 됨: ${links.slice(0, 10).join(', ')}`)
+      for (const w of warnings) log(`[rt] 주의: ${w}`)
       slot = step('Unity 여는 중')
     }
     if (!already) { await waitReaders(name); slot = await launchEditor(slot, VERSION) }
@@ -261,7 +261,7 @@ async function ensureViewer(name: string): Promise<Slot> {
  * [화면이 열려 있는지 확인하고 열기]
  * - 사용자와 같이 화면을 보는 것이 이 도구의 기본이다
  * - Claude 데스크톱 앱: 브라우저 패널은 AI 만 열 수 있어 한 줄로 알린다. 10분에 한 번만 출력한다
- * - 그 밖의 앱, 터미널: 기본 브라우저에 뒤에서 연다. Unity 를 켤 때마다 한 번만. UNITY_RT_OPEN=0 이면 열지 않는다
+ * - 그 밖의 앱, 터미널: 기본 브라우저에 연다. macOS 에서는 뒤에서 열린다. Unity 를 켤 때마다 한 번만. UNITY_RT_OPEN=0 이면 열지 않는다
  * - 안내용 확인이라 실패해도 본 명령에는 영향을 주지 않는다
  */
 export async function offerViewer(slot: Slot, log: (s: string) => void): Promise<void> {
@@ -280,7 +280,7 @@ export async function offerViewer(slot: Slot, log: (s: string) => void): Promise
   const mark = join(slotDir(slot.name), 'opened')
   if (process.env.UNITY_RT_OPEN === '0' || existsSync(mark)) return
   writeFileSync(mark, '')
-  const r = await run('open', ['-g', url])
+  const r = WINDOWS ? await run('cmd', ['/c', 'start', '', url]) : await run('open', ['-g', url])
   log(r.ok ? `[rt] 브라우저에 화면을 열었음: ${url}` : `[rt] 화면 주소: ${url}`)
 }
 

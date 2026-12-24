@@ -17,6 +17,13 @@ if [ "$major" -lt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -lt 18 ]; }; then
   echo "[rt] Node.js $version 은 지원하지 않음. 22.18 이상이 필요" >&2
   exit 1
 fi
+# Windows 의 Git Bash: exec 하면 Windows 에서 보는 부모 관계가 끊긴다. 이 명령을 실행한 AI 세션을 찾을 수 있게 맨 위 셸의 Windows pid 를 넘긴다 (src/sys.ts)
+if [ -r /proc/$$/winpid ]; then
+  top=$$
+  while read -r up < "/proc/$top/ppid" && [ "$up" -gt 1 ]; do top=$up; done
+  read -r UNITY_RT_PARENT < "/proc/$top/winpid"
+  export UNITY_RT_PARENT
+fi
 # TypeScript 를 바꾼 결과를 저장해 두고 다시 쓴다. 명령마다 0.05초쯤 빨라진다 (실측)
 export NODE_COMPILE_CACHE="${UNITY_RT_HOME:-$HOME/.unity-rt}/cache"
 exec node "$(dirname "$self")/rt.ts" "$@"

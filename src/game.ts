@@ -301,7 +301,7 @@ export async function syncRunning(slot: Slot, keep: boolean): Promise<SyncResult
   const result = await syncSlot(slot, keep)
   const { touched } = result
   // 컴파일을 기다리는 동안 같이 찾는다. 큰 프로젝트에서 1초쯤 걸린다
-  const burst = slot.burstOff && (unfinished || touched.some(p => /\.(cs|dll)$/.test(p) || p === join('Packages', 'manifest.json'))) ? usesBurst(codeDirs(slot.project)) : undefined
+  const burst = slot.burstOff && (unfinished || touched.some(p => /\.(cs|dll)$/.test(p) || p === 'Packages/manifest.json')) ? usesBurst(codeDirs(slot.project)) : undefined
   if (touched.length > 0 || unfinished) {
     if (unfinished || touched.some(p => /^Packages\/(manifest|packages-lock)\.json$|^Packages\/[^/]+\/package\.json$/.test(p))) {
       await tell(slot, 'resolve')

@@ -2,24 +2,25 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, test } from 'node:test'
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), 'unity-rt-library-')))
+const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'unity-rt-library-')))
 process.env.UNITY_RT_HOME = join(base, '도구')
-const { CLONE_TREE } = await import('../src/files.ts')
+const { CLONE_TREE, removePath, WINDOWS } = await import('../src/files.ts')
 const { findLibrary } = await import('../src/library.ts')
 const { changedRoot, loadSlot, slotDir, syncSlot } = await import('../src/slot.ts')
 const { run } = await import('../src/sys.ts')
 const { discardCopy, makeCopy } = await import('../src/tidy.ts')
 const { isLinkedWorktree, siblingProjects } = await import('../src/worktree.ts')
-after(() => rmSync(base, { recursive: true, force: true }))
+after(() => removePath(base))
 
 const write = (file: string, text: string) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, text) }
 const read = (file: string) => readFileSync(file, 'utf8')
 const later = () => new Promise(r => setTimeout(r, 20))
+const mac = { skip: WINDOWS && 'macOS 전용' }
 
 // ---------------- 폴더 복제 ----------------
 
@@ -28,7 +29,7 @@ test('clone-tree 는 지금 소스로 만든 것이다 (아니면 npm run build:
   assert.ok(readFileSync(CLONE_TREE).includes(`source:${hash}`))
 })
 
-test('파일이 많은 폴더도 내용, 시각, 권한, 링크까지 그대로 복제한다', async () => {
+test('파일이 많은 폴더도 내용, 시각, 권한, 링크까지 그대로 복제한다', mac, async () => {
   const from = join(base, '원본 폴더'), to = join(base, '복제')
   // 나눠서 복제하는 기준(1000개)보다 많은 폴더와 적은 폴더
   for (let d = 0; d < 12; d++) for (let f = 0; f < 100; f++) write(join(from, '많음', `폴더 ${d}`, '안', `${f}.txt`), `${d}/${f}`)
@@ -53,7 +54,7 @@ test('파일이 많은 폴더도 내용, 시각, 권한, 링크까지 그대로 
   assert.equal(read(join(from, '.숨김')), 'h')
 })
 
-test('읽기 전용 폴더도 새 폴더에는 쓸 수 있게 복제한다', async () => {
+test('읽기 전용 폴더도 새 폴더에는 쓸 수 있게 복제한다', mac, async () => {
   const from = join(base, '잠금'), to = join(base, '잠금 복제')
   for (let f = 0; f < 1100; f++) write(join(from, '큰 폴더/안', `${f}.txt`), `${f}`)
   write(join(from, '작은 폴더/안/a.txt'), 'a'); write(join(from, '열린 폴더/b.txt'), 'b')
@@ -63,12 +64,12 @@ test('읽기 전용 폴더도 새 폴더에는 쓸 수 있게 복제한다', asy
     assert.deepEqual([(await run(CLONE_TREE, [from, to])).stderr, readdirSync(join(to, '큰 폴더/안')).length], ['', 1100])
     for (const f of [...locked, '큰 폴더', '열린 폴더', '.']) write(join(to, f, '새 파일'), 'x')
     assert.equal(read(join(to, '작은 폴더/안/a.txt')), 'a')
-    rmSync(to, { recursive: true })
+    removePath(to)
     assert.equal(statSync(join(from, '작은 폴더')).mode & 0o777, 0o555) // 원본의 권한은 그대로다
   } finally { for (const f of locked.toReversed()) chmodSync(join(from, f), 0o755) }
 })
 
-test('읽지 못한 파일이 있으면 그 이름을 알리며 실패한다', async () => {
+test('읽지 못한 파일이 있으면 그 이름을 알리며 실패한다', mac, async () => {
   const from = join(base, '잠긴 폴더')
   write(join(from, '안/비밀.txt'), 'x'); chmodSync(join(from, '안/비밀.txt'), 0)
   const r = await run(CLONE_TREE, [from, join(base, '잠긴 복제')])
@@ -85,7 +86,7 @@ function project(dir: string, library?: string, version = '6000.3.15f1'): string
   write(join(dir, 'ProjectSettings/ProjectVersion.txt'), `m_EditorVersion: ${version}`)
   write(join(dir, 'ProjectSettings/ProjectSettings.asset'), '  companyName: 회사\n  productName: 게임\n')
   if (library) { write(join(dir, 'Library/ArtifactDB'), library); write(join(dir, 'Library/EditorUserBuildSettings.asset'), 'Android') }
-  return realpathSync(dir)
+  return realpathSync.native(dir)
 }
 
 /** 슬롯을 만든다. 처음 켜기까지 끝난 것으로 둔다 */
@@ -136,7 +137,7 @@ test('켜지 못했거나, 다른 Unity 로 만들었거나, 맞춘 지 오래�
   utimesSync(join(slotDir(first.name), 'synced'), old, old)
   assert.equal(await chosen(source), source)
   // 원본에 Library 가 없으면 오래된 것이라도 처음부터 만드는 것보다 낫다
-  rmSync(join(source, 'Library'), { recursive: true })
+  removePath(join(source, 'Library'))
   assert.equal(await chosen(source), first.project)
   // 켜져 있는데 응답이 없으면 임포트하는 중일 수 있다
   const editor = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', first.project], { stdio: 'ignore' })
@@ -213,7 +214,7 @@ test('Library 가 없는 git worktree 는 같은 저장소의 다른 작업 폴�
   assert.equal(await chosen(one), one)
   // 다른 브랜치가 다른 Unity 버전이면 쓰지 않는다. 지운 작업 폴더의 기록은 무시한다
   project(main, '주 폴더', '6000.4.11f1')
-  rmSync(join(base, '작업 1'), { recursive: true })
+  removePath(join(base, '작업 1'))
   assert.equal(await chosen(two), undefined)
   // 지원하지 않는 옛 버전인 브랜치가 있어도 열 수 있다
   project(main, '주 폴더', '2022.3.62f2')
@@ -240,14 +241,17 @@ test('여러 곳에서 바뀌고, 지우고, 폴더가 새로 생기고, 권한�
   const { project: copy } = await slotOf('반영', source)
   await later()
   write(join(source, 'Assets/A/1.cs'), 'new!')
-  rmSync(join(source, 'Assets/A/지울 폴더'), { recursive: true })
+  removePath(join(source, 'Assets/A/지울 폴더'))
   write(join(source, 'Assets/A/새/깊은/5.cs'), 'five')
-  chmodSync(join(source, 'Assets/B/3.sh'), 0o755)
+  // Windows 에는 실행 권한이 없다
+  if (WINDOWS) write(join(source, 'Assets/B/3.sh'), 'run!')
+  else chmodSync(join(source, 'Assets/B/3.sh'), 0o755)
   write(join(source, 'Packages/my.pkg/4.cs'), 'four!')
   const r = await syncSlot(loadSlot('반영'), false)
   assert.deepEqual(r.changed.sort(), ['Assets/A/1.cs', 'Assets/A/새/깊은/5.cs', 'Assets/A/지울 폴더/2.cs', 'Assets/B/3.sh', 'Packages/my.pkg/4.cs'].sort())
   assert.deepEqual([read(join(copy, 'Assets/A/1.cs')), read(join(copy, 'Assets/A/새/깊은/5.cs')), read(join(copy, 'Packages/my.pkg/4.cs'))], ['new!', 'five', 'four!'])
   assert.equal(existsSync(join(copy, 'Assets/A/지울 폴더')), false)
-  assert.equal(statSync(join(copy, 'Assets/B/3.sh')).mode & 0o777, 0o755)
+  if (WINDOWS) assert.equal(read(join(copy, 'Assets/B/3.sh')), 'run!')
+  else assert.equal(statSync(join(copy, 'Assets/B/3.sh')).mode & 0o777, 0o755)
   assert.deepEqual((await syncSlot(loadSlot('반영'), false)).touched, [])
 })

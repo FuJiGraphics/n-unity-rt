@@ -1,8 +1,8 @@
 // 에디터 에이전트: 컴파일, 사본에 설치, 상태 조회, 명령
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ROOT, RT_HOME, writeAtomic } from './files.ts'
+import { removePath, rename, ROOT, RT_HOME, WINDOWS, writeAtomic } from './files.ts'
 import type { Slot } from './slot.ts'
 import { freePort, run } from './sys.ts'
 import { compilerPaths, editorAppPath } from './unity.ts'
@@ -41,7 +41,7 @@ PluginImporter:
 // 켤 때 이 dll 을 옛 API 에서 새 API 로 바꾸는 검사에서 뺀다. 그 버전의 Unity 로 컴파일했으므로 바꿀 것이 없다
 export const AGENT_ASSET = `Packages/${AGENT_PACKAGE}/Editor/${AGENT_DLL}`
 // 사본의 기기 ID 를 바꾸는 라이브러리 (agent/device_id.c). 에이전트가 Library 에서 불러온다
-const DEVICE_ID = 'device-id.dylib'
+const DEVICE_ID = WINDOWS ? 'device-id.dll' : 'device-id.dylib'
 const SOURCES = readdirSync(join(ROOT, 'agent')).filter(f => f.endsWith('.cs')).sort().map(f => join(ROOT, 'agent', f))
 
 /**
@@ -68,13 +68,16 @@ async function buildAgent(editorVersion: string): Promise<string> {
   ]
   const tmp = join(outDir, `build-${process.pid}`)
   mkdirSync(tmp, { recursive: true })
-  const r = await run(dotnet, [csc, '-nologo', '-noconfig', '-nostdlib', '-target:library', '-optimize', '-unsafe', '-langversion:9',
-    '-nowarn:0649', `-out:${join(tmp, AGENT_DLL)}`, ...refs.map(f => `-r:${f}`), ...SOURCES])
+  // 참조가 180개까지 있어 명령줄에 적으면 Windows 의 한도(32767자)에 가까워진다
+  const list = join(tmp, 'refs.rsp')
+  writeFileSync(list, refs.map(f => `-r:"${f}"`).join('\n'))
+  const r = await run(dotnet, [csc, '-nologo', '-noconfig', '-nostdlib', '-target:library', '-optimize', '-langversion:9', '-utf8output',
+    '-nowarn:0649', ...WINDOWS ? ['-define:WINDOWS'] : [], `-out:${join(tmp, AGENT_DLL)}`, `@${list}`, ...SOURCES])
   if (!r.ok) throw new Error(`에이전트 컴파일 실패 (Unity ${editorVersion})\n${(r.stdout || r.stderr).trim().split('\n').slice(0, 10).join('\n')}`)
   // 다른 세션이 동시에 만들었을 수 있다. 폴더째 바꾸면 한쪽이 실패하므로 파일만 바꿔 넣는다 (내용은 같다)
   mkdirSync(built, { recursive: true })
-  renameSync(join(tmp, AGENT_DLL), out)
-  rmSync(tmp, { recursive: true })
+  rename(join(tmp, AGENT_DLL), out)
+  removePath(tmp)
   return out
 }
 
@@ -88,7 +91,7 @@ export async function installAgent(slot: Slot): Promise<void> {
   const dir = join(slot.project, 'Packages', AGENT_PACKAGE)
   const target = join(dir, 'Editor', AGENT_DLL)
   if (!existsSync(target) || !readFileSync(target).equals(readFileSync(dll))) {
-    rmSync(dir, { recursive: true, force: true })
+    removePath(dir)
     mkdirSync(join(dir, 'Editor'), { recursive: true })
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: AGENT_PACKAGE, version: '1.0.0', displayName: 'unity-rt agent (slot copy only)' }, null, 2))
     copyFileSync(dll, target)
@@ -100,7 +103,7 @@ export async function installAgent(slot: Slot): Promise<void> {
   // 새 파일로 바꿔 넣는다. 있던 파일에 덮어쓰면 macOS 가 서명이 깨진 것으로 보고 불러오는 프로세스를 끝낸다
   const library = join(slot.project, 'Library', `unity-rt-${DEVICE_ID}`)
   copyFileSync(join(ROOT, 'agent', DEVICE_ID), `${library}.tmp`)
-  renameSync(`${library}.tmp`, library)
+  rename(`${library}.tmp`, library)
   writeAtomic(join(slot.project, AGENT_CONFIG), JSON.stringify({ slot: slot.name, port: await freePort(), width: old?.width ?? 0, height: old?.height ?? 0 }))
 }
 

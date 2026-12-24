@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 // unity-rt CLI
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
-import { dirname, extname, join, resolve } from 'node:path'
+import { dirname, extname, join, resolve, sep } from 'node:path'
 import { type AgentState, askAgent, tellAgent } from '../src/agent.ts'
+import { removePath } from '../src/files.ts'
 import { actUntil, CompileError, describe, evalCode, listTargets, type Met, mute, newErrors, pause, play, press, pressKeys, requireCli, resize, scroll, setSpeed, shot, step, stop, syncRunning, type Target, waitCalm, waitCondition } from '../src/game.ts'
 import { chooseSlot, claim, COPY_MS, copyLife, ensureSlot, IDLE_MS, isOpening, liveOwners, markBusy, offerViewer, oldEditor, release, usedByOthers, viewerUrl, waitReaders } from '../src/life.ts'
 import { allMemos, eraseMemos, type Memo, readMemo, writeMemo } from '../src/memo.ts'
 import { begin, type Kind } from '../src/recent.ts'
-import { assertSource, checkName, copyEdits, EDITS, editsHint, isProtected, isStale, lastUsed, loadSlot, lockChoice, lockSlot, markUsed, notFolderAbove, projectRoot, registerSlot, sameSource, setProtected, setStale, type Slot, slotDir, slotExists, slotNames, stopEditor, type SyncResult, syncSlot, updateSlot } from '../src/slot.ts'
-import { findSession, freeMemory, freePort, isAlive, run } from '../src/sys.ts'
+import { assertSource, checkName, copyEdits, EDITS, editsHint, filesNamed, isProtected, isStale, lastUsed, loadSlot, lockChoice, lockSlot, markUsed, notFolderAbove, projectRoot, registerSlot, sameSource, setProtected, setStale, type Slot, slotDir, slotExists, slotNames, stopEditor, type SyncResult, syncSlot, updateSlot } from '../src/slot.ts'
+import { findSession, freeMemory, freePort, isAlive } from '../src/sys.ts'
 import { archiveSaved, assertRemovable, emptyTrash, removeSlot, tidy } from '../src/tidy.ts'
 import { CLI_ENV, command } from '../src/unity.ts'
 import { serveViewer, stopViewer, viewerInfo } from '../src/view.ts'
@@ -474,7 +475,7 @@ function saveShot(name: string, target: string | undefined, png: Buffer): string
   const file = join(dir, `${new Date().toISOString().replace(/[:.]/g, '-')}.png`)
   writeFileSync(file, png)
   // 최근 30장만 남긴다
-  for (const old of readdirSync(dir).sort().slice(0, -30)) rmSync(join(dir, old), { force: true })
+  for (const old of readdirSync(dir).sort().slice(0, -30)) removePath(join(dir, old))
   return file
 }
 
@@ -512,7 +513,7 @@ async function remove(name: string): Promise<void> {
     const backup = await removeSlot(name)
     out(`[rt] 끄고 사본을 지움: ${name}${backup ? `. 사본에서 고친 파일 보관: ${backup}` : ''}`)
   })
-  emptyTrash()
+  await emptyTrash()
 }
 
 async function clean(now: boolean): Promise<void> {
@@ -579,7 +580,7 @@ async function start(slot: Slot, p: Parsed, timeoutMs: number): Promise<AgentSta
   const from = Date.now(), fast = p.flag.has('fast')
   const s = await working(slot.name, 'play', p.opt.note ?? '게임 시작', () => play(slot, p.opt.scene, timeoutMs, fast, !p.opt.until))
   if (!s.scene && !p.opt.scene && s.playedAt >= from) {
-    const scenes = (await run('find', [join(slot.project, 'Assets'), '-name', '*.unity'])).stdout.split('\n').filter(Boolean).map(f => f.slice(slot.project.length + 1)).sort()
+    const scenes = (await filesNamed(join(slot.project, 'Assets'), '.unity')).map(f => f.slice(slot.project.length + 1).replaceAll(sep, '/')).sort()
     if (scenes.length > 0) info(`[rt] Build Settings 에 장면이 없어 빈 장면으로 시작함. 장면을 정하려면 stop 한 뒤: unity-rt play --scene <경로>\n  있는 장면 ${scenes.length}개: ${scenes.slice(0, 5).join(', ')}`)
   }
   if (fast && !s.fast && s.playedAt >= from) info('[rt] --fast 를 쓰지 않고 시작함. 코드를 불러온 뒤 게임, eval, 테스트, 메뉴 중 하나를 실행했음 (또는 프로젝트가 스스로 코드를 다시 불러오지 않게 정해 둠)')

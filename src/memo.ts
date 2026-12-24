@@ -2,9 +2,9 @@
 // - 무엇을 적을지는 정하지 않는다. 로그인 방식은 프로젝트마다 달라 도구가 알 수 없다
 // - 슬롯 폴더 밖에 이름과 제품(회사, 제품 이름)별로 둔다. 로그인 정보가 이 둘로 나뉘므로, 사본을 다시 만들거나 다른 worktree 에서 열어도
 //   같은 로그인 정보에는 같은 메모가 보이고, 이름만 같은 다른 프로젝트의 메모와는 섞이지 않는다
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { RT_HOME, writeAtomic } from './files.ts'
+import { removePath, RT_HOME, writeAtomic } from './files.ts'
 
 export type Memo = { text: string, at: number, source: string }
 type Key = { name: string, product?: string, source: string }
@@ -43,5 +43,5 @@ export function writeMemo({ name, product, source }: Key, text: string): void {
 }
 
 export function eraseMemos(name: string): void {
-  rmSync(fileOf(name), { force: true })
+  removePath(fileOf(name))
 }

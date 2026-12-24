@@ -13,8 +13,8 @@ function checkout(dir: string): { root: string, repository: string, linked: bool
   if (!existsSync(git)) return dirname(dir) === dir ? undefined : checkout(dirname(dir))
   if (!statSync(git).isFile()) return { root: dir, repository: git, linked: false }
   const target = resolve(dir, readFileSync(git, 'utf8').replace(/^gitdir:/, '').trim())
-  const linked = target.match(/^(.*)\/worktrees\/[^/]+$/)
-  return { root: dir, repository: linked ? linked[1] : target, linked: !!linked }
+  const linked = basename(dirname(target)) === 'worktrees'
+  return { root: dir, repository: linked ? dirname(dirname(target)) : target, linked }
 }
 
 export function isLinkedWorktree(dir: string): boolean {

@@ -1,16 +1,17 @@
 // 사본을 가볍게 켜는 판단
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, test } from 'node:test'
 
 const base = realpathSync(mkdtempSync(join(tmpdir(), 'unity-rt-slot-')))
 process.env.UNITY_RT_HOME = join(base, '도구')
+const { removePath } = await import('../src/files.ts')
 const { codeDirs, usesBurst } = await import('../src/slot.ts')
 const { childrenOf } = await import('../src/sys.ts')
-after(() => rmSync(base, { recursive: true, force: true }))
+after(() => removePath(base))
 
 /** 반환값: 파일 하나만 있는 프로젝트가 Burst 를 쓰는 것으로 보이는지 */
 async function burstWith(name: string, file: string, text: string): Promise<boolean> {
@@ -59,10 +60,10 @@ test('manifest 가 file: 로 연결한 바깥 폴더와, 지정한 파일만도 
 })
 
 test('자식 프로세스는 바로 아래의 것만 찾는다', async () => {
-  const child = spawn('/bin/sleep', ['31.25'], { stdio: 'ignore' })
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', '자식 31.25'], { stdio: 'ignore' })
   try {
-    assert.deepEqual(await childrenOf(process.pid, /sleep 31\.25/), [child.pid])
-    assert.deepEqual(await childrenOf(process.pid, /sleep 99/), [])
-    assert.deepEqual(await childrenOf(process.ppid, /sleep 31\.25/), [])
+    assert.deepEqual(await childrenOf(process.pid, /자식 31\.25$/), [child.pid])
+    assert.deepEqual(await childrenOf(process.pid, /자식 99/), [])
+    assert.deepEqual(await childrenOf(process.ppid, /자식 31\.25$/), [])
   } finally { child.kill() }
 })

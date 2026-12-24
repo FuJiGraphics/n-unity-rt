@@ -5,9 +5,9 @@
   "type": "module",
   "bin": { "unity-rt": "bin/unity-rt" },
   "scripts": {
-    "test": "node --test 'test/*.test.ts'",
+    "test": "node --test \"test/*.test.ts\"",
     "build:clone-tree": "xcrun clang -arch arm64 -arch x86_64 -mmacosx-version-min=11 -Os -Wall -Werror -DSOURCE_HASH=\\\"$(shasum -a 256 native/clone_tree.c | cut -c1-64)\\\" -o native/clone-tree native/clone_tree.c",
-    "build:device-id": "xcrun clang -dynamiclib -arch arm64 -arch x86_64 -mmacosx-version-min=11 -Os -Wall -Werror -fvisibility=hidden -DSOURCE_HASH=\\\"$(shasum -a 256 agent/device_id.c | cut -c1-64)\\\" -install_name @rpath/device-id.dylib -o agent/device-id.dylib agent/device_id.c"
+    "build:device-id": "sh agent/build_device_id.sh"
   },
   "engines": { "node": ">=22.18" },
   "license": "MIT"

@@ -1,13 +1,13 @@
-// 슬롯: 원본 프로젝트의 APFS clone 사본 + 그 사본을 연 batchmode 에디터
+// 슬롯: 원본 프로젝트의 사본(macOS 는 APFS clone) + 그 사본을 연 batchmode 에디터
 // 원본 프로젝트는 읽기만 한다. pipeline 패키지와 에이전트는 사본에만 설치한다
-import { spawn } from 'node:child_process'
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { AGENT_ASSET, AGENT_CONFIG, AGENT_PACKAGE, agentPort, installAgent, movePort, tellAgent } from './agent.ts'
-import { CLONE_TREE, readIfExists, RT_HOME, writeAtomic } from './files.ts'
-import { isolatedCommand } from './home.ts'
-import { childrenOf, findProcesses, freePort, isAlive, listenSockets, processGroup, run, sleep, terminate } from './sys.ts'
+import { CLONE_TREE, isInUse, readIfExists, removePath, rename, RT_HOME, WINDOWS, writeAtomic } from './files.ts'
+import { isolatedCommand, productSuffix } from './home.ts'
+import { childrenOf, findProcesses, freePort, isAlive, listenSockets, processGroup, run, sleep, startDetached, terminate } from './sys.ts'
 import { cliError, editorAppPath, editorBinary, projectEditorVersion, unity } from './unity.ts'
+import { assertSpace, type Change, copyTree, copyWritable, mirror, search, tree } from './windows.ts'
 
 const SLOTS = join(RT_HOME, 'slots')
 // 사본에서 직접 고친 파일을 보관하는 곳. 사본을 지워도 남는다
@@ -49,13 +49,16 @@ export type Slot = {
 
 // ---------------- 슬롯 파일 ----------------
 
+// Windows 에서 폴더 이름으로 쓸 수 없는 글자, 끝의 점과 공백, 장치 이름
+const NOT_FOLDER = /[<>:"|?*\x00-\x1f]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i
+
 /**
  * [슬롯 이름 검사]
  * - 이름이 폴더 이름이 된다. '.', '..', '/' 를 받으면 다른 슬롯이나 상위 폴더를 지울 수 있다
  * - 반환값: NFC 로 통일한 이름. macOS 폴더 이름은 한글 자모가 분리된 형식(NFD)일 수 있어 입력한 이름과 문자열이 다르다
  */
 export function checkName(name: string): string {
-  if (!name || name.startsWith('.') || /[/\\\0]/.test(name)) throw new Error(`슬롯 이름으로 쓸 수 없음: "${name}"`)
+  if (!name || name.startsWith('.') || /[/\\\0]/.test(name) || (WINDOWS && NOT_FOLDER.test(name))) throw new Error(`슬롯 이름으로 쓸 수 없음: "${name}"`)
   return name.normalize('NFC')
 }
 
@@ -107,17 +110,19 @@ async function tryLock(file: string, missing: () => void): Promise<(() => void) 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       writeFileSync(mine, String(process.pid))
-      try { linkSync(mine, file) } finally { rmSync(mine, { force: true }) }
+      try { linkSync(mine, file) } finally { removePath(mine) }
       // 슬롯을 지우고 나면 같은 이름의 새 슬롯이 이미 잠겨 있을 수 있다. 내 잠금만 푼다
-      return () => { if (readIfExists(file) === String(process.pid)) rmSync(file) }
+      return () => { if (readIfExists(file) === String(process.pid)) removePath(file) }
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT') missing()
+      // Windows 에서는 다른 rt 가 지우는 중인 잠금 파일이 이렇게 나온다
+      if ((e as NodeJS.ErrnoException).syscall === 'link' && isInUse(e)) return undefined
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e
       const holder = readIfExists(file)
       if (holder === undefined) continue
       if (await isAlive(Number(holder), 'rt.ts')) return undefined
       // 확인하는 사이 다른 rt 가 새로 잡았으면 지우지 않는다
-      if (readIfExists(file) === holder) rmSync(file, { force: true })
+      if (readIfExists(file) === holder) removePath(file)
     }
   }
   return undefined
@@ -176,7 +181,7 @@ export function lastUsed(name: string): number {
  * [삭제 방지]
  * - 켠 사본은 자동 정리와 clean, close 가 지우지 않는다. 끄기 전까지 남는다
  * - slot.json 과 다른 파일에 둔다. 화면과 명령이 동시에 slot.json 을 고치면 한쪽의 변경이 사라질 수 있다
- * - 폴더 권한으로도 막는다. 삭제 방지를 모르는 0.3.0 이 다른 앱에서 아직 돌고 있으면 2시간 뒤에 지운다
+ * - macOS 에서는 폴더 권한으로도 막는다. 삭제 방지를 모르는 0.3.0 이 다른 앱에서 아직 돌고 있으면 2시간 뒤에 지운다
  */
 const protectFile = (name: string) => join(slotDir(name), 'protected')
 
@@ -186,9 +191,11 @@ export function isProtected(name: string): boolean {
 
 export async function setProtected(name: string, on: boolean): Promise<void> {
   if (on) writeFileSync(protectFile(name), '')
-  const r = await run('chmod', on ? ['+a', 'everyone deny delete', slotDir(name)] : ['-N', slotDir(name)])
-  if (!r.ok) throw new Error(`삭제 방지를 바꾸지 못함: ${r.stderr.trim()}`)
-  if (!on) rmSync(protectFile(name), { force: true })
+  if (!WINDOWS) {
+    const r = await run('chmod', on ? ['+a', 'everyone deny delete', slotDir(name)] : ['-N', slotDir(name)])
+    if (!r.ok) throw new Error(`삭제 방지를 바꾸지 못함: ${r.stderr.trim()}`)
+  }
+  if (!on) removePath(protectFile(name))
 }
 
 /**
@@ -204,7 +211,7 @@ export function isStale(name: string): boolean {
 
 export function setStale(name: string, on: boolean): void {
   if (on) writeFileSync(staleFile(name), '')
-  else rmSync(staleFile(name), { force: true })
+  else removePath(staleFile(name))
 }
 
 // 이름 없이 열 때 붙는 이름인지 (기본 이름, 기본 이름-2 등)
@@ -254,13 +261,14 @@ export function assertSource(name: string, source: string): void {
  * - 반환값: 새로 만들었으면 true. 확인하는 사이 다른 세션이 같은 이름으로 먼저 만들었으면 false
  */
 export async function registerSlot(source: string, name: string): Promise<boolean> {
-  if (process.platform !== 'darwin') throw new Error('unity-rt 는 macOS 에서만 동작함')
+  if (process.platform !== 'darwin' && !WINDOWS) throw new Error('unity-rt 는 macOS 와 Windows 에서만 동작함')
   const editorVersion = projectEditorVersion(source)
   await editorAppPath(editorVersion)
   const dir = slotDir(name)
   mkdirSync(dir, { recursive: true })
-  if (statSync(source).dev !== statSync(dir).dev) {
-    rmSync(dir, { recursive: true })
+  // APFS clone 은 같은 디스크 안에서만 된다. Windows 에서는 복사하므로 상관없다
+  if (!WINDOWS && statSync(source).dev !== statSync(dir).dev) {
+    removePath(dir)
     throw new Error(`원본과 사본 폴더(${RT_HOME})가 다른 디스크에 있음. UNITY_RT_HOME 을 원본과 같은 디스크의 폴더로 지정`)
   }
   // 원본에 제품 이름이 없으면 Unity 가 폴더 이름으로 정한다. 다른 사본과 PlayerPrefs 를 같이 쓰지 않게 폴더 이름을 나눈다 (isolateProduct)
@@ -272,7 +280,7 @@ export async function registerSlot(source: string, name: string): Promise<boolea
     // 슬롯이 지워진 뒤 AI 가 기억하던 사본 경로에 파일을 썼으면 폴더가 생겨 있다. 사본을 만들면서 지워지지 않게 옮긴다
     if (existsSync(slot.project)) {
       mkdirSync(join(EDITS, name), { recursive: true })
-      renameSync(slot.project, newBackupDir(name))
+      rename(slot.project, newBackupDir(name))
     }
     markUsed(name) // 등록하자마자 다른 세션의 정리가 안 쓰는 슬롯으로 보지 않게 한다
     writeAtomic(join(dir, 'slot.json'), JSON.stringify(slot, null, 2))
@@ -285,24 +293,23 @@ export async function registerSlot(source: string, name: string): Promise<boolea
  * - 잠금 안에서 부른다. 이전에 중간에 끊긴 사본이 있으면 지우고 처음부터 만든다
  * - 다 만들었다는 표시(created)는 부르는 쪽이 한다. 보관한 파일까지 넣어야 끝난 것이다
  * - library: Library 를 가져올 곳 (library.ts). 다른 사본이면 패키지 설정도 가져온다. 이미 pipeline 이 들어 있어 다시 설치하지 않는다
- * - 반환값: 사본 안에 남은 심볼릭 링크. 원본과 같은 파일을 가리키므로 고치면 원본이 바뀐다
+ * - 반환값: 알려 줄 주의할 점
  */
 export async function createCopy(slot: Slot, library?: { project: string, copy: boolean }): Promise<string[]> {
-  // 앞선 rt 만 끊기고 복사는 계속 돌고 있을 수 있다
-  for (const pid of await findProcesses(`${CLONE_TREE} `, slot.project)) terminate(pid)
-  rmSync(slot.project, { recursive: true, force: true })
+  // 앞선 rt 만 끊기고 복사는 계속 돌고 있을 수 있다. Windows 에서는 rt 가 직접 복사하므로 같이 끝난다
+  if (!WINDOWS) for (const pid of await findProcesses(`${CLONE_TREE} `, slot.project)) terminate(pid)
+  removePath(slot.project)
   mkdirSync(slot.project, { recursive: true })
-  for (const d of CLONE_DIRS) {
+  const folders = CLONE_DIRS.flatMap(d => {
     const from = d === 'Library' ? library?.project : slot.source
-    if (!from || !existsSync(join(from, d))) continue
-    const r = await run(CLONE_TREE, [join(from, d), join(slot.project, d)])
-    if (!r.ok) throw new Error(`프로젝트 복사 실패 (${d}): ${(r.stderr || r.error || '').trim().split('\n').slice(0, 5).join('\n')}`)
-  }
-  for (const f of STALE_FILES) rmSync(join(slot.project, f), { force: true })
+    return from && existsSync(join(from, d)) ? [{ from: join(from, d), to: join(slot.project, d) }] : []
+  })
+  const warnings = WINDOWS ? await copyFolders(folders, slot) : await cloneFolders(folders, slot)
+  for (const f of STALE_FILES) removePath(join(slot.project, f))
   // 사본에서 내용을 바꾸는 파일은 새로 쓴다. 심볼릭 링크면 원본이 바뀌고, 읽기 전용이면(Perforce 등) 바꿀 수 없다
   for (const f of [MANIFEST, LOCK, PROJECT_SETTINGS]) {
     const from = join(library?.copy && f !== PROJECT_SETTINGS ? library.project : slot.source, f)
-    rmSync(join(slot.project, f), { force: true })
+    removePath(join(slot.project, f))
     if (existsSync(from)) writeFileSync(join(slot.project, f), readFileSync(from))
   }
   if (library?.copy) overrideLock(slot)
@@ -315,8 +322,38 @@ export async function createCopy(slot: Slot, library?: { project: string, copy: 
   isolateProduct(slot)
   await markSynced(slot, slot.project)
   setKept(slot.name, [])
-  const links = await run('find', [join(slot.project, 'Assets'), join(slot.project, 'Packages'), '-type', 'l'])
-  return links.stdout.split('\n').filter(Boolean).map(l => l.slice(slot.project.length + 1))
+  return warnings
+}
+
+type Folder = { from: string, to: string }
+
+async function cloneFolders(folders: Folder[], slot: Slot): Promise<string[]> {
+  for (const { from, to } of folders) {
+    const r = await run(CLONE_TREE, [from, to])
+    if (!r.ok) throw new Error(`프로젝트 복사 실패 (${basename(from)}): ${(r.stderr || r.error || '').trim().split('\n').slice(0, 5).join('\n')}`)
+  }
+  const found = await run('find', [join(slot.project, 'Assets'), join(slot.project, 'Packages'), '-type', 'l'])
+  const links = found.stdout.split('\n').filter(Boolean).map(l => l.slice(slot.project.length + 1))
+  return links.length > 0 ? [`심볼릭 링크라 원본과 같은 파일이므로 사본에서도 고치면 안 됨: ${links.slice(0, 10).join(', ')}`] : []
+}
+
+/**
+ * [Windows 에서 폴더 복사]
+ * - 링크가 가리키는 내용까지 복사하므로 사본에 링크가 남지 않는다
+ */
+async function copyFolders(folders: Folder[], slot: Slot): Promise<string[]> {
+  await assertSpace(folders.map(f => f.from), slotDir(slot.name))
+  const locked: string[] = [], long: string[] = []
+  for (const { from, to } of folders) {
+    const library = basename(from) === 'Library'
+    const r = await copyTree(from, to, library).catch(e => { throw new Error(`프로젝트 복사 실패 (${basename(from)}): ${(e as Error).message}`) })
+    locked.push(...r.locked)
+    long.push(...r.long)
+  }
+  return [
+    ...locked.length > 0 ? [`원본 Unity 가 잡고 있어 Library 의 파일 ${locked.length}개를 가져오지 못함. Unity 가 다시 만듦: ${locked.slice(0, 10).join(', ')}`] : [],
+    ...long.length > 0 ? [`경로가 260자를 넘어 Unity 가 읽지 못할 수 있는 파일 ${long.length}개. 환경 변수 UNITY_RT_HOME 을 짧은 폴더(C:/rt 등)로 지정하면 짧아짐: ${long[0]}`] : [],
+  ]
 }
 
 // ---------------- 에디터 켜기, 끄기 ----------------
@@ -355,6 +392,10 @@ export function codeDirs(project: string): string[] {
  * - paths: 찾아볼 폴더나 파일. [BurstCompile] 이 있는 코드나, 그것을 쓴 dll 을 찾는다
  */
 export async function usesBurst(paths: string[]): Promise<boolean> {
+  if (WINDOWS) {
+    const code = (text: string) => /^\s*\[[^\]\n]*BurstCompile/m.test(text), dll = (text: string) => text.includes('BurstCompileAttribute')
+    return (await search(paths, name => name.endsWith('.cs') ? code : name.endsWith('.dll') ? dll : undefined)).length > 0
+  }
   const r = await run('find', ['-L', ...paths,
     '(', '-name', '*.cs', '-exec', 'grep', '-lE', '^[[:space:]]*\\[[^]]*BurstCompile', '{}', '+', ')',
     '-o', '(', '-name', '*.dll', '-exec', 'grep', '-lF', 'BurstCompileAttribute', '{}', '+', ')'])
@@ -377,17 +418,16 @@ export async function launchEditor(slot: Slot, version: string): Promise<Slot> {
   isolateProduct(slot)
   await installAgent(slot)
   await pinPipelinePort(slot.project)
-  rmSync(join(slot.project, PIPELINE_PORT_FILE), { force: true })
+  removePath(join(slot.project, PIPELINE_PORT_FILE))
   const [app, burst] = await Promise.all([editorAppPath(slot.editorVersion), usesBurst(codeDirs(slot.project))])
   const bin = editorBinary(app), burstOff = !burst
   const log = join(slotDir(slot.name), 'editor.log')
-  rmSync(log, { force: true })
+  removePath(log)
   const { cmd, args, env } = await isolatedCommand(slot.name, slotDir(slot.name), slot.source, bin, ['-batchmode', '-ignoreCompilerErrors', '-projectPath', slot.project, '-logFile', log,
     '-disable-assembly-updater', AGENT_ASSET, ...burstOff ? ['--burst-disable-compilation'] : []])
-  const child = spawn(cmd, args, { detached: true, stdio: 'ignore', env })
-  child.unref()
+  const editorPid = await startDetached(cmd, args, { env })
   clearImportPending(slot.name) // 켜질 때 바뀐 파일을 모두 읽는다
-  return updateSlot(slot.name, { editorPid: child.pid, editorRt: version, burstOff, stopped: undefined, failed: undefined })
+  return updateSlot(slot.name, { editorPid, editorRt: version, burstOff, stopped: undefined, failed: undefined })
 }
 
 /**
@@ -415,9 +455,10 @@ export async function pipelineReady(slot: Slot): Promise<boolean> {
  * - 다시 필요하면 Unity 가 스스로 켠다. 그때 늦어지는 시간은 0.1초다 (실측)
  * - 임포트 워커는 많은 파일을 임포트한 뒤 2, 3개가 남고 하나가 0.5GB 넘게 쓴다. 하나로 줄인다.
  *   직접 끄면 게임 로그에 오류가 남고, 0 개로 지정하면 6000.6 이 거부한다 (실측). 줄이지 못해도 동작은 같으므로 결과를 보지 않는다
+ * - Windows 에서는 서버를 끄지 않는다. 꺼도 Unity 가 다시 켜는지 확인하지 못했다
  */
 export async function stopHelpers(slot: Slot): Promise<void> {
-  for (const pid of await childrenOf(slot.editorPid!, /\/(UnityPackageManager|Unity\.ILPP\.Runner) /)) terminate(pid)
+  if (!WINDOWS) for (const pid of await childrenOf(slot.editorPid!, /\/(UnityPackageManager|Unity\.ILPP\.Runner) /)) terminate(pid)
   if ((await childrenOf(slot.editorPid!, / -name AssetImportWorker/)).length > 1) await tellAgent(slot, 'one-worker')
 }
 
@@ -430,13 +471,14 @@ export function editorExitReason(slot: Slot): { title: string, hint: string, det
   const lines = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : []
   const from = (re: RegExp, count: number) => { const i = lines.findIndex(l => re.test(l)); return i < 0 ? '' : lines.slice(i, i + count).join('\n').trim() }
   // "Access token is unavailable" 같은 줄은 정상으로 켜질 때도 나온다 (실측). 끝나는 이유로 쓰는 문구만 본다
-  const license = from(/No valid Unity Editor license|Unity has not been activated/i, 3)
+  // 198 은 라이선스가 없을 때의 종료 코드다. 6000.6 은 문구 없이 이것만 남기기도 한다 (Windows 에서 실측)
+  const license = from(/No valid Unity Editor license|Unity has not been activated/i, 3) || from(/with return code 198/, 1)
   if (license) return { title: 'Unity 라이선스를 확인하지 못함', hint: 'Unity Hub 에서 로그인과 라이선스를 확인해 주세요', detail: license }
   const packages = from(/An error occurred while resolving packages/i, 12)
   if (packages) return { title: '패키지를 불러오지 못함', hint: '원본 프로젝트의 패키지 설정을 확인해 주세요', detail: packages }
   const locked = from(/another Unity instance is running with this project open/i, 2)
   if (locked) return { title: '이미 열려 있음', hint: '같은 사본을 연 Unity 를 닫아 주세요', detail: locked }
-  const crash = from(/Native Crash Reporting|Received signal SIG|Aborting batchmode due to/i, 5)
+  const crash = from(/Native Crash Reporting|Received signal SIG|Aborting batchmode due to|^Crash!!!/i, 5)
   return { title: 'Unity 가 꺼짐', hint: '채팅에 아래 내용을 알려 주세요', detail: crash || lines.filter(l => l.trim()).slice(-8).join('\n') || `로그 없음: ${file}` }
 }
 
@@ -487,11 +529,9 @@ const PROJECT_SETTINGS = 'ProjectSettings/ProjectSettings.asset'
 const MANIFEST = 'Packages/manifest.json'
 const LOCK = 'Packages/packages-lock.json'
 
-const productSuffix = (name: string) => ` (unity-rt ${name})`
-
 /**
  * [사본의 PlayerPrefs 를 원본과 분리]
- * - PlayerPrefs 파일(~/Library/Preferences/unity.<회사>.<제품>.plist)은 전용 홈을 줘도 실제 홈에 저장된다 (실측).
+ * - PlayerPrefs 파일(~/Library/Preferences/unity.<회사>.<제품>.plist)은 전용 홈을 줘도 실제 홈에 저장된다 (실측). Windows 에서는 레지스트리다.
  *   이름이 회사, 제품으로 정해지므로 제품 이름을 바꿔야 원본 에디터와 로그인 정보가 섞이지 않는다
  * - 원본 ProjectSettings.asset 의 productName 에 슬롯 이름을 붙여 사본에 쓴다. 다른 줄은 원본 그대로
  * - 0.3.0 은 ' (rt 이름)' 을 붙였다. 그때는 기기 ID 가 사용자 에디터와 같았으므로 저장된 로그인 정보를 이어받지 않게 다른 이름을 쓴다
@@ -528,7 +568,7 @@ async function assertNotReferenced(slot: Slot, pkg: string): Promise<void> {
   const cache = join(slot.project, 'Library', 'PackageCache')
   const dir = existsSync(cache) ? readdirSync(cache).find(d => d.startsWith(`${pkg}@`)) : undefined
   if (!dir) return // 아직 받은 적 없는 패키지면 프로젝트가 컴파일에 쓰고 있을 수 없다
-  const asmdefs = (await run('find', [join(cache, dir), '-name', '*.asmdef'])).stdout.split('\n').filter(Boolean)
+  const asmdefs = await filesNamed(join(cache, dir), '.asmdef')
   const needles = new Set<string>()
   for (const f of asmdefs) {
     const d = JSON.parse(readFileSync(f, 'utf8')) as { name: string, rootNamespace?: string }
@@ -540,8 +580,9 @@ async function assertNotReferenced(slot: Slot, pkg: string): Promise<void> {
   if (needles.size === 0) return
   const roots = [join(slot.source, 'Assets'), ...readdirSync(join(slot.source, 'Packages'), { withFileTypes: true })
     .filter(e => e.isDirectory()).map(e => join(slot.source, 'Packages', e.name))]
-  const r = await run('grep', ['-rlF', '--include=*.cs', '--include=*.asmdef', '--include=*.asmref', ...[...needles].flatMap(n => ['-e', n]), ...roots])
-  const hits = r.stdout.split('\n').filter(Boolean)
+  const code = ['.cs', '.asmdef', '.asmref']
+  const hits = WINDOWS ? await search(roots, name => code.some(c => name.endsWith(c)) ? text => [...needles].some(n => text.includes(n)) : undefined)
+    : (await run('grep', ['-rlF', ...code.map(c => `--include=*${c}`), ...[...needles].flatMap(n => ['-e', n]), ...roots])).stdout.split('\n').filter(Boolean)
   if (hits.length > 0) throw new Error(`사본에서 ${pkg} 를 빼거나 바꿀 수 없음. 프로젝트가 사용 중: ${hits.slice(0, 5).join(', ')}`)
 }
 
@@ -593,7 +634,7 @@ async function overrideManifest(slot: Slot): Promise<boolean> {
   for (const [pkg, value] of Object.entries(merged.dependencies as Record<string, string>)) {
     if (!value.startsWith('file:')) continue
     const target = resolve(packages, value.slice(5))
-    if (!target.startsWith(`${packages}/`)) merged.dependencies[pkg] = `file:${target}`
+    if (!target.startsWith(packages + sep)) merged.dependencies[pkg] = `file:${target.replaceAll(sep, '/')}`
   }
   for (const pkg of SLOT_EXCLUDED_PACKAGES) {
     if (!(pkg in merged.dependencies)) continue
@@ -639,7 +680,7 @@ export function importPending(name: string): boolean {
 }
 
 export function clearImportPending(name: string): void {
-  rmSync(join(slotDir(name), IMPORT_FILE), { force: true })
+  removePath(join(slotDir(name), IMPORT_FILE))
 }
 
 type Synced = { at: number, files?: Set<string>, time: 'ctimeMs' | 'mtimeMs' }
@@ -665,12 +706,22 @@ export function syncedAt(slot: Slot): number {
 /**
  * [폴더 안의 모든 파일]
  * - links: 링크 폴더 안도 볼지. readdirSync 의 recursive 는 상위 폴더를 가리키는 링크가 둘이면 끝나지 않는다. find 는 순환을 건너뛴다
- * - 반환값: root 기준 경로. .meta 는 뺀다
+ * - 반환값: root 기준 경로('/' 로 나눔). .meta 는 뺀다
  */
 async function filesIn(root: string, dirs: string[], links: boolean): Promise<string[]> {
+  if (WINDOWS) return (await tree(root, dirs.filter(d => existsSync(join(root, d))), links)).filter(e => e.kind === 'file' && !e.path.endsWith('.meta')).map(e => e.path)
   const r = await run('find', [links ? '-L' : '-P', ...dirs.map(d => join(root, d)), '-type', 'f', '-print0'])
   if (!r.ok && !r.stdout) throw new Error(`파일 목록을 읽지 못함: ${r.stderr.trim().split('\n')[0]}`)
   return r.stdout.split('\0').filter(f => f && !f.endsWith('.meta')).map(f => f.slice(root.length + 1))
+}
+
+/**
+ * [이름이 end 로 끝나는 파일]
+ * - 반환값: 전체 경로
+ */
+export async function filesNamed(dir: string, end: string): Promise<string[]> {
+  if (WINDOWS) return (await tree(dir, [''], false)).filter(e => e.kind === 'file' && e.path.endsWith(end)).map(e => join(dir, e.path))
+  return (await run('find', [dir, '-name', `*${end}`])).stdout.split('\n').filter(Boolean)
 }
 
 // from: 원본에서 온 파일만 들어 있는 폴더. 사본을 막 만들었으면 사본, 반영한 뒤면 원본
@@ -719,8 +770,6 @@ function keptFiles(slot: Slot): string[] {
   return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as string[] : []
 }
 
-type Change = { path: string, kind: 'copy' | 'delete' }
-
 /**
  * [rsync 출력 해석]
  * - itemize 형식: "<변경 플래그> <경로>", 삭제는 "*deleting <경로>"
@@ -749,27 +798,39 @@ export function changedRoot(slot: Pick<Slot, 'source' | 'project'>, dir: string,
   const [first, ...rest] = paths.map(p => dirname(p).split('/'))
   let at = dir
   for (let i = 1; i < first.length && rest.every(r => r[i] === first[i]); i++) {
-    const next = join(at, first[i])
+    const next = `${at}/${first[i]}`
     if (![slot.source, slot.project].every(root => lstatSync(join(root, next), { throwIfNoEntry: false })?.isDirectory())) break
     at = next
   }
   return at
 }
 
-// at: dir 안에서 이 폴더만 본다
-async function rsync(slot: Slot, dir: string, dryRun: boolean, keep: string[], at = dir): Promise<Change[]> {
-  // .meta 는 지우지 않는다. 원본 에디터가 아직 안 만든 .meta 를 사본 에디터가 만들었을 수 있고, 지우면 매번 다시 임포트한다
-  // 자산이 지워져 남은 .meta 는 Unity 가 refresh 때 지운다
+// 원본의 것을 그대로 가져오지 않는 파일. 사본에 맞게 바꿔 쓰거나(overrideManifest, overrideLock, isolateProduct) 사본에만 있다
+const OWN_FILES = [MANIFEST, LOCK, PROJECT_SETTINGS, `Packages/${AGENT_PACKAGE}`]
+
+/**
+ * [원본의 폴더를 사본에 반영]
+ * - at: dir 안에서 이 폴더만 본다
+ * - keep: 사본의 것을 그대로 둘 파일. 원본에서 링크인 폴더를 사본에서 실제 폴더로 바꿔 고쳤으면 그 폴더를 통째로 둔다. 파일만 빼면 링크로 되돌리다 실패한다.
+ *   Windows 사본에는 링크 대신 내용이 들어 있어 그 파일만 둔다
+ * - .meta 는 지우지 않는다. 원본 에디터가 아직 안 만든 .meta 를 사본 에디터가 만들었을 수 있고, 지우면 매번 다시 임포트한다. 자산이 지워져 남은 .meta 는 Unity 가 refresh 때 지운다
+ * - ProjectSettings 에는 사본 에디터가 스스로 만드는 파일이 있다. 지우면 만들고 지우기를 되풀이한다
+ * - 반환값: 바뀐 파일. dryRun 이면 반영하지 않고 알려 주기만 한다
+ */
+async function reflect(slot: Slot, dir: string, dryRun: boolean, keep: string[], at = dir): Promise<Change[]> {
+  const kept = WINDOWS ? keep : keep.map(k => notFolderAbove(slot.source, k) ?? k)
+  const skip = [...OWN_FILES, ...kept].filter(p => p.startsWith(`${at}/`)), remove = dir !== 'ProjectSettings'
+  return WINDOWS ? mirror(slot.source, slot.project, at, dryRun, remove, path => skip.some(s => path === s || path.startsWith(`${s}/`)))
+    : rsync(slot, at, dryRun, remove, skip)
+}
+
+async function rsync(slot: Slot, at: string, dryRun: boolean, remove: boolean, skip: string[]): Promise<Change[]> {
   // -8: 없으면 한글 파일 이름의 일부 바이트를 \#234 처럼 바꿔 출력해 경로를 알 수 없다 (macOS 기본 rsync, 실측)
   // -a 에서 소유자, 그룹은 뺀다. 사본 폴더의 그룹이 다르면 모든 파일이 바뀐 것으로 나온다 (실측)
   const args = ['-rlpt', '-8', '--filter', 'P *.meta', '--itemize-changes']
-  // ProjectSettings 에는 사본 에디터가 스스로 만드는 파일이 있다. 지우면 만들고 지우기를 되풀이한다
-  if (dir !== 'ProjectSettings') args.push('--delete')
+  if (remove) args.push('--delete')
   if (dryRun) args.push('-n')
-  if (at === 'Packages') args.push('--exclude', '/manifest.json', '--exclude', '/packages-lock.json', '--exclude', `/${AGENT_PACKAGE}`)
-  if (at === 'ProjectSettings') args.push('--exclude', '/ProjectSettings.asset')
-  // 원본에서 링크인 폴더를 사본에서 실제 폴더로 바꿔 고쳤으면 그 폴더를 통째로 둔다. 파일만 빼면 링크로 되돌리다 실패한다
-  for (const k of keep) if (k.startsWith(`${at}/`)) args.push('--exclude', escapeRsync((notFolderAbove(slot.source, k) ?? k).slice(at.length)))
+  for (const s of skip) args.push('--exclude', escapeRsync(s.slice(at.length)))
   const copy = join(slot.project, at), apply = () => run('rsync', [...args, `${join(slot.source, at)}/`, `${copy}/`])
   let r = await apply(), done = r.stdout
   // 0.4.2 까지는 원본에서 읽기 전용인 폴더를 사본에도 그대로 만들었다. 그 안의 파일은 바꾸거나 지울 수 없다
@@ -786,12 +847,12 @@ async function rsync(slot: Slot, dir: string, dryRun: boolean, keep: string[], a
     if (!(mode & 0o200)) chmodSync(path, mode | 0o200)
   }
   // 지우려다 실패한 파일은 두 번 나온다
-  return [...new Map(parseRsync(done).map(c => [c.path, { ...c, path: join(at, c.path) }])).values()]
+  return [...new Map(parseRsync(done).map(c => [c.path, { ...c, path: `${at}/${c.path}` }])).values()]
 }
 
 // 원본과 사본의 다른 점. 반영하지는 않는다
 async function compare(slot: Slot): Promise<Change[]> {
-  return (await Promise.all(SYNC_DIRS.map(d => rsync(slot, d, true, [])))).flat()
+  return (await Promise.all(SYNC_DIRS.map(d => reflect(slot, d, true, [])))).flat()
 }
 
 export type SyncResult = {
@@ -848,9 +909,10 @@ export async function copyEdits(slot: Slot): Promise<string[]> {
 export async function copyFiles(paths: string[], from: string, to: string): Promise<void> {
   for (const p of paths) {
     mkdirSync(dirname(join(to, p)), { recursive: true })
-    rmSync(join(to, p), { force: true })
+    removePath(join(to, p))
     const meta = existsSync(join(from, `${p}.meta`)) && !existsSync(join(to, `${p}.meta`))
     for (const f of meta ? [p, `${p}.meta`] : [p]) {
+      if (WINDOWS) { await copyWritable(join(from, f), join(to, f)); continue }
       const r = await run('cp', ['-c', join(from, f), join(to, f)])
       if (!r.ok) throw new Error(`파일 복사 실패 (${f}): ${r.stderr.trim()}`)
     }
@@ -889,7 +951,7 @@ export function editsHint(name: string, source?: string): string {
 
 /**
  * [원본 변경을 사본에 반영]
- * - rsync 로 바뀐 파일만 복사한다. 수정 시각을 그대로 옮겨야 Unity 가 바뀐 파일만 다시 임포트한다
+ * - 바뀐 파일만 복사한다. 수정 시각을 그대로 옮겨야 Unity 가 바뀐 파일만 다시 임포트한다
  * - 사본에서 직접 고친 파일은 원본으로 되돌리고, 고친 내용은 보관 폴더에 남긴다. keep 이면 되돌리지 않는다
  * - manifest.json 은 원본 내용에 사본의 pipeline 항목만 더해 쓴다. 통째로 덮으면 pipeline 이 빠져 CLI 연결이 끊긴다
  * - packages-lock.json 은 원본에서 바뀌었을 때만 새로 쓴다. 사본 에디터가 pipeline 을 더해 다시 저장하므로 내용은 늘 다르다
@@ -908,7 +970,7 @@ export async function syncSlot(slot: Slot, keep: boolean): Promise<SyncResult> {
   if (isolateProduct(slot)) written.push(PROJECT_SETTINGS)
   for (const d of SYNC_DIRS) {
     const paths = diff.map(c => c.path).filter(p => p.startsWith(`${d}/`) && !kept.includes(p))
-    if (paths.length > 0) written.push(...(await rsync(slot, d, false, kept, changedRoot(slot, d, paths))).map(c => c.path))
+    if (paths.length > 0) written.push(...(await reflect(slot, d, false, kept, changedRoot(slot, d, paths))).map(c => c.path))
   }
   setKept(slot.name, kept)
   await markSynced(slot, slot.source)

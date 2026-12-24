@@ -2,17 +2,17 @@
 // - 에디터 상태는 이 서버만 조회해 저장해 두고, 페이지에는 저장한 값을 바로 준다
 // - 여기서 부르는 함수는 모두 비동기여야 한다. 동기 실행이 하나라도 있으면 그동안 화면, 상태, 버튼이 함께 멈춘다
 import { spawn } from 'node:child_process'
-import { existsSync, openSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, openSync, readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, request, type ServerResponse } from 'node:http'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { type AgentReply, type AgentState, agentPort, askAgent, type CommandReply, tellAgent } from './agent.ts'
-import { ROOT, VERSION } from './files.ts'
+import { ROOT, RT_HOME, VERSION } from './files.ts'
 import { copyExpired, isOpening, liveOwners, ownersGone, stopReason } from './life.ts'
 import { readMemo } from './memo.ts'
 import { decide, REFUSED_LIMIT_MS, type Verdict } from './phase.ts'
 import { begin, type Entry, type Kind, readRecent, summarize } from './recent.ts'
 import { isProtected, loadSlot, markUsed, setProtected, type Slot, slotDir, stopEditor, tryLockSlot, updateSlot, verifySlotPorts } from './slot.ts'
-import { freePort, isAlive, sleep, terminate } from './sys.ts'
+import { freePort, isAlive, sleep, startDetached, terminate } from './sys.ts'
 import { discardCopy, editedRecently, emptyTrash, removeSlot } from './tidy.ts'
 
 const RT = join(ROOT, 'bin', 'rt.ts')
@@ -22,6 +22,9 @@ const RT = join(ROOT, 'bin', 'rt.ts')
 function viewerMarker(name: string): string {
   return `rt.ts view ${name} --port`
 }
+
+// 슬롯 폴더 밖에 둔다. 화면 서버가 자기 슬롯 폴더를 지울 때, Windows 에서는 그 안의 파일을 연 채로 옮길 수 없다
+export const viewerLog = (name: string) => join(RT_HOME, 'logs', `${name}.log`)
 
 export type ViewerInfo = { pid: number, version: string, tabs: number, uptimeMs: number }
 
@@ -51,20 +54,18 @@ export async function spawnViewer(slot: Slot): Promise<Slot> {
     if (i === 50) terminate(slot.viewerPid!, 'SIGKILL')
     await sleep(60)
   }
+  const log = viewerLog(slot.name)
+  mkdirSync(dirname(log), { recursive: true })
   for (const port of [slot.viewerPort ?? await freePort(), await freePort()]) {
-    const log = openSync(join(slotDir(slot.name), 'viewer.log'), 'a')
-    const child = spawn(process.execPath, [RT, 'view', slot.name, '--port', String(port)], { detached: true, stdio: ['ignore', log, log] })
-    child.unref()
-    let exited = false
-    child.on('exit', () => { exited = true })
-    for (let i = 0; i < 100 && !exited; i++) {
+    const pid = await startDetached(process.execPath, [RT, 'view', slot.name, '--port', String(port)], { log })
+    for (let i = 0; i < 100 && exists(pid); i++) {
       const info = await viewerInfo({ ...slot, viewerPort: port }, 500)
-      if (info?.pid === child.pid) return updateSlot(slot.name, { viewerPid: child.pid, viewerPort: port })
+      if (info?.pid === pid) return updateSlot(slot.name, { viewerPid: pid, viewerPort: port })
       await sleep(60)
     }
-    if (!exited) terminate(child.pid!)
+    if (exists(pid)) terminate(pid)
   }
-  throw new Error(`화면 서버를 띄우지 못함. 로그: ${join(slotDir(slot.name), 'viewer.log')}`)
+  throw new Error(`화면 서버를 띄우지 못함. 로그: ${log}`)
 }
 
 export async function viewerAlive(slot: Slot): Promise<boolean> {
@@ -260,7 +261,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
       const expired = copyExpired(now)
       if (live === 0) await close(now.stopped?.why ?? reason.why, expired ? () => removeSlot(name) : undefined)
       else if (now.created && expired) await discardCopy(name)
-      emptyTrash()
+      await emptyTrash()
     } finally { unlock() }
   }
 
@@ -317,8 +318,8 @@ export async function serveViewer(name: string, port: number): Promise<void> {
   function wake(): void {
     if (waking || editorAlive) return
     waking = true
-    const out = openSync(join(slotDir(name), 'viewer.log'), 'a')
-    spawn(process.execPath, [RT, 'wake', name], { stdio: ['ignore', out, out] })
+    const out = openSync(viewerLog(name), 'a')
+    spawn(process.execPath, [RT, 'wake', name], { stdio: ['ignore', out, out], windowsHide: true })
       .on('close', () => { waking = false })
       // 이 서버가 떠 있는 동안 Node 를 업데이트하면 실행 파일 경로가 없어진다
       .on('error', e => { waking = false; log(`다시 켜기 실패: ${e.message}`); notice = { at: Date.now(), title: '열지 못함', detail: '채팅에서 이어서 시키면 다시 열려요' } })

@@ -1,6 +1,7 @@
 // Unity 설치, 공식 Unity CLI 호출
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { WINDOWS } from './files.ts'
 import { run, type RunResult, UTF8_ENV } from './sys.ts'
 
 // 공식 CLI 는 끝나기 전에 사용 통계를 보낸다. 명령마다 1초씩 늦어지므로 rt 가 부르는 것에서는 보내지 않게 한다 (실측: 1.04초 -> 0.04초)
@@ -22,7 +23,7 @@ export function projectEditorVersion(projectPath: string): string {
 
 /**
  * [Unity 에디터 설치 경로]
- * - 반환값: Unity.app 경로. 설치돼 있지 않으면 설치 명령을 담아 실패
+ * - 반환값: macOS 는 Unity.app, Windows 는 Unity.exe 가 있는 폴더. 설치돼 있지 않으면 설치 명령을 담아 실패
  */
 export async function editorAppPath(version: string): Promise<string> {
   const r = await unity(['editors', '--installed', '--format', 'json'])
@@ -30,27 +31,27 @@ export async function editorAppPath(version: string): Promise<string> {
   const list: Array<{ version: string, location: string }> = JSON.parse(r.stdout).data.items
   const hit = list.find(e => e.version === version)
   if (!hit) throw new Error(`이 프로젝트의 Unity ${version} 이 설치돼 있지 않음. 설치: unity install ${version}`)
-  return hit.location
+  return WINDOWS ? dirname(hit.location) : hit.location
 }
 
 export function editorBinary(app: string): string {
-  return join(app, 'Contents', 'MacOS', 'Unity')
+  return WINDOWS ? join(app, 'Unity.exe') : join(app, 'Contents', 'MacOS', 'Unity')
 }
 
 /**
  * [Unity 설치에 들어 있는 C# 컴파일러]
- * - 버전마다 위치가 다르다. 6000.2 까지는 Contents 바로 아래에, 6000.3 부터는 Contents/Resources/Scripting 에 있다.
+ * - 버전마다 위치가 다르다. macOS 는 6000.2 까지 Contents 바로 아래에, 6000.3 부터 Contents/Resources/Scripting 에 있다. Windows 는 모두 Data 아래다 (6000.3, 6000.6 설치 파일로 확인).
  *   그 안에서는 6000.4 까지 DotNetSdkRoslyn, 6000.6 은 DotNetSdk/sdk/<버전>/Roslyn/bincore
  */
 export function compilerPaths(app: string): { scripting: string, dotnet: string, csc: string } {
-  const contents = join(app, 'Contents'), moved = join(contents, 'Resources', 'Scripting')
+  const contents = join(app, WINDOWS ? 'Data' : 'Contents'), moved = join(contents, 'Resources', 'Scripting')
   const scripting = existsSync(moved) ? moved : contents
   const sdk = join(scripting, 'DotNetSdk', 'sdk')
   const csc = [
     join(scripting, 'DotNetSdkRoslyn', 'csc.dll'),
     ...(existsSync(sdk) ? readdirSync(sdk).map(v => join(sdk, v, 'Roslyn', 'bincore', 'csc.dll')) : []),
   ].find(f => existsSync(f))
-  const dotnet = [join(scripting, 'NetCoreRuntime', 'dotnet'), join(scripting, 'DotNetSdk', 'dotnet')].find(f => existsSync(f))
+  const dotnet = ['NetCoreRuntime', 'DotNetSdk'].map(d => join(scripting, d, WINDOWS ? 'dotnet.exe' : 'dotnet')).find(f => existsSync(f))
   if (!csc || !dotnet) throw new Error(`이 Unity 설치에서 C# 컴파일러를 찾지 못함: ${scripting}`)
   return { scripting, dotnet, csc }
 }

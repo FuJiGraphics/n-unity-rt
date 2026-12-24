@@ -1,14 +1,15 @@
 // 제목 메모가 사본을 지운 뒤에도 남고 다른 프로젝트와 섞이지 않는지
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 
 const home = mkdtempSync(join(tmpdir(), 'unity-rt-memo-'))
 process.env.UNITY_RT_HOME = home
+const { removePath } = await import('../src/files.ts')
 const { allMemos, readMemo, writeMemo } = await import('../src/memo.ts')
-after(() => rmSync(home, { recursive: true, force: true }))
+after(() => removePath(home))
 
 const slotOf = (name: string, product: string, source = `/${product}`) => ({ name, product, source })
 const text = (name: string, product: string) => readMemo(slotOf(name, product))?.text
