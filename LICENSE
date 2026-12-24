@@ -1,21 +1,71 @@
-MIT License
+unity-rt 라이선스 1.0
 
 Copyright (c) 2026 FuJiGraphics
+https://github.com/FuJiGraphics/n-unity-rt
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+이 저장소의 코드, 문서, 이미지(이하 "소프트웨어")에 적용한다.
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. 허용
+   - 누구나 무료로 설치하고 실행할 수 있다. 상업적 목적과 회사 업무에도 쓸 수 있다.
+   - 수정하지 않은 복사본은 아래 2번을 지키면 다시 배포할 수 있다.
+   - 소프트웨어로 확인하거나 만든 결과물(게임, 로그, 화면 등)에는 아무 조건이 없다.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+2. 저작자 표기
+   - 소프트웨어를 다시 배포하거나, 제품이나 서비스에 포함하거나, 공개적으로 소개할 때는
+     제작자 "FuJiGraphics" 와 위 저장소 주소를 알아볼 수 있게 표시한다.
+   - 소프트웨어에 들어 있는 저작권 표시와 이 라이선스를 지우거나 바꾸지 않는다.
+
+3. 사전 허락 없이 할 수 없는 것
+   - 소프트웨어를 수정, 개작, 번역하거나 일부를 떼어 다른 코드에 넣는 것, 그 결과를 배포하는 것.
+   - 소프트웨어를 인공지능 모델의 학습, 미세 조정, 증류에 쓰거나 그런 목적의 데이터 모음에 넣는 것.
+     소프트웨어를 설치하고 사용하기 위해 AI 도구가 읽고 실행하는 것은 여기에 해당하지 않는다.
+   허락은 저장소의 Issues 에서 요청한다. 제작자가 글로 허락한 범위에서만 할 수 있다.
+
+4. 적용하지 않는 것
+   - samples/ 안의 Unity 템플릿 파일에는 Unity 의 조건이 적용된다.
+   - 이 라이선스로 바뀌기 전에 MIT 라이선스로 공개된 버전에는 MIT 라이선스가 그대로 적용된다.
+   - 법이나 GitHub 이용 약관이 허용하는 행위는 제한하지 않는다.
+
+5. 종료
+   조건을 어기면 이 라이선스로 받은 권리는 끝난다. 알게 된 날부터 30일 안에 바로잡으면 다시 살아난다.
+
+6. 보증 없음
+   소프트웨어는 있는 그대로 제공하며 어떤 보증도 하지 않는다. 법이 허용하는 한, 제작자는 소프트웨어를
+   쓰거나 쓰지 못해서 생긴 손해에 책임지지 않는다.
+
+아래 영어 번역과 뜻이 다르면 한국어가 우선한다.
+
+----------------------------------------------------------------------
+
+unity-rt License 1.0 (English translation)
+
+This license covers the code, documents and images in this repository (the "Software").
+
+1. Permitted
+   - Anyone may install and run the Software free of charge, including for commercial purposes and at work.
+   - Unmodified copies may be redistributed, provided that section 2 is followed.
+   - No conditions apply to the results of using the Software (games, logs, screenshots and so on).
+
+2. Attribution
+   - When you redistribute the Software, include it in a product or service, or present it publicly,
+     visibly credit "FuJiGraphics" and link to https://github.com/FuJiGraphics/n-unity-rt.
+   - Do not remove or change the copyright notices in the Software or this license.
+
+3. Not permitted without prior permission
+   - Modifying, adapting or translating the Software, or taking parts of it into other code, or distributing the result.
+   - Using the Software to train, fine-tune or distill artificial intelligence models, or including it in a dataset
+     for such purposes. AI tools reading and running the Software in order to install and use it are not covered by this.
+   Ask for permission in the Issues of the repository. Only what the author permits in writing is allowed.
+
+4. Not covered
+   - Unity template files in samples/ remain under Unity's terms.
+   - Versions published under the MIT License before the change to this license remain under the MIT License.
+   - Nothing here restricts acts permitted by law or by the GitHub Terms of Service.
+
+5. Termination
+   Your rights under this license end if you break its conditions. They are restored if you correct the breach
+   within 30 days of learning of it.
+
+6. No warranty
+   The Software is provided "as is", without warranty of any kind. To the extent permitted by law, the author is not
+   liable for any damage arising from the use of, or inability to use, the Software.

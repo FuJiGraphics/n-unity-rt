@@ -119,4 +119,13 @@ bin/unity-rt close Spinner
 
 ## 라이선스
 
-[MIT](LICENSE). Unity Technologies 와 관계없는 개인 프로젝트입니다.
+[unity-rt 라이선스](LICENSE)를 따릅니다.
+
+| 할 수 있는 것 | 허락이 필요한 것 |
+|---|---|
+| 무료 사용, 회사 업무와 상업적 이용 | 코드 수정, 일부를 떼어 다른 코드에 쓰기 |
+| 저작자(FuJiGraphics)와 저장소 주소를 표기하고 그대로 재배포 | AI 모델의 학습에 쓰기 |
+
+수정이나 학습에 쓰려면 [Issues](https://github.com/FuJiGraphics/n-unity-rt/issues) 에서 먼저 허락을 받아 주세요. AI 도구가 이 플러그인을 설치하고 사용하는 것은 학습에 해당하지 않습니다.
+
+Unity Technologies 와 관계없는 개인 프로젝트입니다.
