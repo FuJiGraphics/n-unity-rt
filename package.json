@@ -1,6 +1,6 @@
 {
   "name": "unity-rt",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "작업 중인 에디터를 방해하지 않고 Unity 게임을 백그라운드에서 병렬로 디버깅하는 도구",
   "type": "module",
   "bin": { "unity-rt": "bin/unity-rt" },
