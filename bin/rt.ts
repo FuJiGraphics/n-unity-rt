@@ -12,7 +12,7 @@ import { begin, type Kind } from '../src/recent.ts'
 import { assertSource, checkName, copyEdits, EDITS, editsHint, filesNamed, isProtected, isStale, lastUsed, loadSlot, lockChoice, lockSlot, markUsed, notFolderAbove, projectRoot, registerSlot, sameSource, setProtected, setStale, type Slot, slotDir, slotExists, slotNames, stopEditor, type SyncResult, syncSlot, updateSlot } from '../src/slot.ts'
 import { findSession, freeMemory, freePort, isAlive } from '../src/sys.ts'
 import { archiveSaved, assertRemovable, emptyTrash, removeSlot, tidy } from '../src/tidy.ts'
-import { CLI_ENV, command, editorAppPath, hasCli, hubEditor } from '../src/unity.ts'
+import { CLI_ENV, CLI_MISSING, command, editorAppPath, hasCli, hubEditor } from '../src/unity.ts'
 import { listCheats, runCheat } from '../src/cheats.ts'
 import { playHookFile, playHookPlaces, powerSaveFiles, profileFile, profilePlaces, profileSettings, readProfile } from '../src/profile.ts'
 import { serveViewer, stopViewer, viewerInfo } from '../src/view.ts'
@@ -587,7 +587,7 @@ async function passthrough(argv: string[]): Promise<void> {
   try {
     process.exitCode = await working(name, 'other', note ?? 'Unity 명령 실행', () => new Promise<number>((ok, fail) => {
       const child = spawn('unity', ['--no-banner', '--non-interactive', 'command', '--project-path', slot.project, ...args], { stdio: 'inherit', env: CLI_ENV })
-      child.on('error', fail)
+      child.on('error', e => fail((e as NodeJS.ErrnoException).code === 'ENOENT' ? new Error(CLI_MISSING) : e))
       child.on('close', c => ok(c ?? 1))
     }))
   } finally { await reportErrors(slot) }

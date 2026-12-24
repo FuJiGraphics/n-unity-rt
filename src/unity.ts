@@ -67,6 +67,8 @@ export function hubEditor(version: string): string | undefined {
   return candidates.find(f => existsSync(WINDOWS ? join(f, 'Unity.exe') : f))
 }
 
+export const CLI_MISSING = '이 일에는 공식 Unity CLI(unity 명령)가 필요한데 없음. 설치 방법: https://docs.unity.com/en-us/unity-cli/use-unity-cli\n  이미 설치했으면 unity 가 있는 폴더가 PATH 에 있는지 확인'
+
 let cli: Promise<boolean> | undefined
 // 공식 Unity CLI 가 깔려 있는지. 없어도 켜기, 값 조회, 로그는 된다 (pipeline.ts)
 export function hasCli(): Promise<boolean> {
@@ -101,7 +103,7 @@ export function compilerPaths(app: string): { scripting: string, dotnet: string,
  */
 export async function unity(args: string[], timeoutMs = 60_000): Promise<RunResult> {
   const r = await run('unity', ['--no-banner', '--non-interactive', ...args], { timeoutMs, env: CLI_ENV })
-  if (r.missing) throw new Error('이 일에는 공식 Unity CLI(unity 명령)가 필요한데 없음. 설치 방법: https://docs.unity.com/en-us/unity-cli/use-unity-cli\n  이미 설치했으면 unity 가 있는 폴더가 PATH 에 있는지 확인')
+  if (r.missing) throw new Error(CLI_MISSING)
   return r
 }
 

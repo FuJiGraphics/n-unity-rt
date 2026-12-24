@@ -117,6 +117,7 @@ export async function armPlayHook(slot: Slot, state: AgentState, log: (s: string
   const body = readFileSync(file, 'utf8'), version = String(statSync(file).mtimeMs)
   const mark = join(slotDir(slot.name), HOOK_MARK), id = `${state.pid}:${state.instance}:${version}`
   if (readIfExists(mark) === id) return
+  // 간격은 시간으로 잰다. update 가 불리는 횟수는 컴퓨터마다 달라 창 없는 macOS 에서는 초당 수백 번이다 (실측)
   // 표식은 하나고 값이 훅의 판이다. 훅을 고쳐 다시 걸면 값이 달라져 먼저 건 것이 스스로 빠진다. 둘이 같이 돌면 서로 값을 덮는다
   const code = `var key = "unity-rt.on-play"; var version = ${JSON.stringify(version)};
 if ((System.AppDomain.CurrentDomain.GetData(key) as string) == version) return "already";
@@ -124,13 +125,14 @@ System.AppDomain.CurrentDomain.SetData(key, version);
 System.Func<bool> hook = () => {
 ${body}
 };
-int count = 0; bool done = false, was = false;
+double next = 0; bool done = false, was = false;
 UnityEditor.EditorApplication.CallbackFunction tick = null;
 tick = () => {
   if ((System.AppDomain.CurrentDomain.GetData(key) as string) != version) { UnityEditor.EditorApplication.update -= tick; return; }
   if (!UnityEditor.EditorApplication.isPlaying) { was = false; return; }
-  if (!was) { was = true; done = false; count = 0; }
-  if (done || count++ % 30 != 0) return;
+  if (!was) { was = true; done = false; next = 0; }
+  if (done || UnityEditor.EditorApplication.timeSinceStartup < next) return;
+  next = UnityEditor.EditorApplication.timeSinceStartup + 0.5;
   try { done = hook(); } catch (System.Exception e) { done = true; UnityEngine.Debug.LogWarning("[unity-rt] 시작 훅에서 예외. 이번 판에서는 그만 부름: " + e); }
 };
 UnityEditor.EditorApplication.update += tick;
