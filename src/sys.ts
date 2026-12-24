@@ -7,6 +7,9 @@ export const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 
 // AI 앱이 띄운 셸에는 로캘이 없는 경우가 많다. UTF-8 로캘이 없으면 ps 와 Unity CLI 가 한글 경로를 읽지 못한다 (실측)
 export const UTF8_ENV: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'en_US.UTF-8' }
+// macOS 명령을 실행하는 환경. PATH 에 Homebrew 의 GNU 도구가 먼저 있어도 macOS 의 것을 쓴다
+// cp -c 는 macOS 에만 있고 rsync 는 출력 형식이 다르다. macOS 의 rsync 는 안에서 PATH 의 rsync 를 또 실행해, 경로를 다 적어도 소용없다 (실측)
+const MAC_ENV: NodeJS.ProcessEnv = { ...UTF8_ENV, PATH: `/usr/bin:/bin:/usr/sbin:/sbin:${process.env.PATH}` }
 
 export type RunResult = { ok: boolean, code: number | null, stdout: string, stderr: string, missing: boolean, denied: boolean, error?: string }
 
@@ -17,7 +20,7 @@ export type RunResult = { ok: boolean, code: number | null, stdout: string, stde
  */
 export function run(cmd: string, args: string[], opts: { timeoutMs?: number, env?: NodeJS.ProcessEnv } = {}): Promise<RunResult> {
   return new Promise(res => {
-    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], env: opts.env ?? UTF8_ENV, timeout: opts.timeoutMs })
+    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], env: opts.env ?? MAC_ENV, timeout: opts.timeoutMs })
     const out: Buffer[] = [], err: Buffer[] = []
     child.stdout.on('data', d => out.push(d))
     child.stderr.on('data', d => err.push(d))
@@ -31,7 +34,7 @@ export function run(cmd: string, args: string[], opts: { timeoutMs?: number, env
 }
 
 // ps 의 시작 시각은 시간대에 따라 다르게 나온다
-const PS_ENV = { ...UTF8_ENV, TZ: 'UTC' }
+const PS_ENV = { ...MAC_ENV, TZ: 'UTC' }
 
 async function ps(args: string[]): Promise<string> {
   const r = await run('ps', args, { env: PS_ENV })
@@ -178,4 +181,9 @@ export async function listenSockets(): Promise<ListenSocket[]> {
     }
   }
   return out
+}
+
+// 여유 메모리 비율(%). macOS 가 압축하거나 비울 수 있는 것까지 센 값이다
+export async function freeMemory(): Promise<number> {
+  return Number((await run('sysctl', ['-n', 'kern.memorystatus_level'])).stdout)
 }

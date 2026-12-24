@@ -39,12 +39,40 @@ test('사본의 링크로 원본 파일을 고칠 수 없다', async () => {
   assert.equal(readFileSync(join(source, 'b'), 'utf8'), '원본')
 })
 
+test('실행 파일이 정한 Node 캐시 폴더를 Unity 에 넘기지 않는다', async () => {
+  process.env.NODE_COMPILE_CACHE = outside
+  try { assert.equal((await inSlot('echo "[$NODE_COMPILE_CACHE]"')).out, '[]') } finally { delete process.env.NODE_COMPILE_CACHE }
+})
+
 test('홈은 사본마다 다르고, 라이선스 폴더만 실제 홈과 같다', async () => {
   const show = 'echo "$HOME|$CFFIXED_USER_HOME"; ls "$HOME/Library/Application Support" 2>/dev/null; echo $1'
   assert.equal((await inSlot(show)).out, `${homeDir('하나')}|${homeDir('하나')}\n-useTestPrefs`)
   assert.equal((await inSlot(show, '둘')).out, `${homeDir('둘')}|${homeDir('둘')}\n-useTestPrefs`)
   assert.equal(realpathSync(join(homeDir('하나'), 'Library/Unity')), realpathSync(join(homedir(), 'Library/Unity')))
   assert.equal(lstatSync(join(homeDir('하나'), 'Library')).isSymbolicLink(), false)
+})
+
+test('패키지 캐시는 사용자와 같이 쓴다. 0.4.2 까지 따로 있던 것은 지운다', async () => {
+  const user = join(source, '패키지 사용자'), home = process.env.HOME, PACKAGES = 'Library/Caches/Unity/upm'
+  mkdirSync(join(user, PACKAGES), { recursive: true })
+  writeFileSync(join(user, PACKAGES, '받은 것'), '사용자')
+  mkdirSync(join(homeDir('넷'), PACKAGES), { recursive: true })
+  writeFileSync(join(homeDir('넷'), PACKAGES, '옛 것'), '사본')
+  process.env.HOME = user
+  try {
+    for (const name of ['넷', '다섯', '넷']) {
+      assert.deepEqual(await inSlot(`cat "$HOME/${PACKAGES}/받은 것" && echo x > "$HOME/${PACKAGES}/${name}" && ls "$HOME/${PACKAGES}" | grep -c '옛 것'`, name), { ok: false, out: '사용자0' }, name)
+      assert.ok(existsSync(join(user, PACKAGES, name)))
+    }
+    // 사용자가 옮겨 둔 캐시에도 쓸 수 있다. 원본 안이라 막혀 있는 자리에서 시험한다
+    const moved = join(source, '옮긴 캐시')
+    assert.equal((await inSlot(`echo x > '${moved}'`, '넷')).ok, false)
+    writeFileSync(join(user, '.upmconfig.toml'), `cacheRoot = "${moved}"\n`)
+    assert.ok((await inSlot(`echo x > '${moved}/설정'`, '넷')).ok)
+    rmSync(join(user, '.upmconfig.toml'))
+    process.env.UPM_CACHE_ROOT = join(source, '환경 변수 캐시')
+    assert.ok((await inSlot(`echo x > "$UPM_CACHE_ROOT/설정"`, '넷')).ok)
+  } finally { process.env.HOME = home; delete process.env.UPM_CACHE_ROOT }
 })
 
 test('다른 앱을 열거나 조종하고, 클립보드를 읽고 쓸 수 없다', async () => {

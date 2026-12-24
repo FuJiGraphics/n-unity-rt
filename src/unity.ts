@@ -1,7 +1,10 @@
 // Unity 설치, 공식 Unity CLI 호출
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { run, type RunResult } from './sys.ts'
+import { run, type RunResult, UTF8_ENV } from './sys.ts'
+
+// 공식 CLI 는 끝나기 전에 사용 통계를 보낸다. 명령마다 1초씩 늦어지므로 rt 가 부르는 것에서는 보내지 않게 한다 (실측: 1.04초 -> 0.04초)
+export const CLI_ENV: NodeJS.ProcessEnv = { ...UTF8_ENV, DO_NOT_TRACK: '1' }
 
 /**
  * [프로젝트의 Unity 버전]
@@ -36,10 +39,12 @@ export function editorBinary(app: string): string {
 
 /**
  * [Unity 설치에 들어 있는 C# 컴파일러]
- * - 버전마다 위치가 다르다. 6000.4 까지 DotNetSdkRoslyn, 6000.6 은 DotNetSdk/sdk/<버전>/Roslyn/bincore (실측)
+ * - 버전마다 위치가 다르다. 6000.2 까지는 Contents 바로 아래에, 6000.3 부터는 Contents/Resources/Scripting 에 있다.
+ *   그 안에서는 6000.4 까지 DotNetSdkRoslyn, 6000.6 은 DotNetSdk/sdk/<버전>/Roslyn/bincore
  */
 export function compilerPaths(app: string): { scripting: string, dotnet: string, csc: string } {
-  const scripting = join(app, 'Contents', 'Resources', 'Scripting')
+  const contents = join(app, 'Contents'), moved = join(contents, 'Resources', 'Scripting')
+  const scripting = existsSync(moved) ? moved : contents
   const sdk = join(scripting, 'DotNetSdk', 'sdk')
   const csc = [
     join(scripting, 'DotNetSdkRoslyn', 'csc.dll'),
@@ -55,8 +60,8 @@ export function compilerPaths(app: string): { scripting: string, dotnet: string,
  * - CLI 가 없으면 바로 실패한다. 그 밖의 실패는 결과로 돌려준다
  */
 export async function unity(args: string[], timeoutMs = 60_000): Promise<RunResult> {
-  const r = await run('unity', ['--no-banner', '--non-interactive', ...args], { timeoutMs })
-  if (r.missing) throw new Error('Unity CLI(unity 명령)가 없음. 설치한 뒤 다시 실행')
+  const r = await run('unity', ['--no-banner', '--non-interactive', ...args], { timeoutMs, env: CLI_ENV })
+  if (r.missing) throw new Error('Unity CLI(unity 명령)가 없음. 설치 방법: https://docs.unity.com/en-us/unity-cli/use-unity-cli\n  이미 설치했으면 unity 가 있는 폴더가 PATH 에 있는지 확인')
   return r
 }
 

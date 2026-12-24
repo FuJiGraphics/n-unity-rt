@@ -1,14 +1,16 @@
 // 사본 Unity 를 다른 컴퓨터에서 켠 것처럼 분리: 전용 홈, 전용 에디터 설정, 밖에 쓰기 금지
-import { existsSync, lstatSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { RT_HOME } from './files.ts'
 import { run } from './sys.ts'
 
+// 받은 패키지를 두는 곳. 내용 해시로 저장해 여러 에디터가 같이 쓴다
+const PACKAGES = 'Library/Caches/Unity/upm'
 // 실제 홈과 같이 쓰는 폴더. 라이선스가 없으면 켜지지 않고, 패키지와 컴파일 캐시(내용 해시별 저장)가 없으면 몇 GB 를 다시 받는다
-const SHARED = ['Library/Unity', 'Library/Caches/com.unity3d.UnityEditor']
+const SHARED = ['Library/Unity', 'Library/Caches/com.unity3d.UnityEditor', PACKAGES]
 // 읽기만 하는 설정. Git 주소의 패키지와 인증이 필요한 패키지 저장소에 쓴다. HTTPS 인증 정보는 키체인에 있어 gitLogin 이 맡는다
-const CONFIG = ['.gitconfig', '.ssh', '.npmrc', '.upmconfig.toml']
+const CONFIG = ['.gitconfig', '.config/git', '.netrc', '.ssh', '.npmrc', '.upmconfig.toml']
 
 /**
  * [사본 전용 홈 폴더]
@@ -18,12 +20,27 @@ export function homeDir(name: string): string {
   return join(RT_HOME, 'homes', name)
 }
 
+/**
+ * [사용자가 옮겨 둔 패키지 캐시]
+ * - 환경 변수나 .upmconfig.toml 로 옮길 수 있다. 사본의 패키지 관리자도 이 설정을 따르고, 쓰지 못하면 Unity 가 켜지다 꺼진다 (실측)
+ * - 반환값: 옮기지 않았으면 빈 목록
+ */
+function movedCache(real: string): string[] {
+  const config = join(real, '.upmconfig.toml')
+  const root = process.env.UPM_CACHE_ROOT ?? (existsSync(config) ? readFileSync(config, 'utf8').match(/^\s*cacheRoot\s*=\s*(["'])(.+)\1/m)?.[2] : undefined)
+  if (!root) return []
+  mkdirSync(root, { recursive: true })
+  return [realpathSync(root)]
+}
+
 async function makeHome(name: string, real: string): Promise<string> {
   const home = homeDir(name)
   mkdirSync(home, { recursive: true })
   for (const p of SHARED) mkdirSync(join(real, p), { recursive: true })
   for (const p of [...SHARED, ...CONFIG].filter(p => existsSync(join(real, p)))) {
     mkdirSync(dirname(join(home, p)), { recursive: true })
+    // 0.4.2 까지는 패키지 캐시가 이름마다 따로 있었다
+    if (p === PACKAGES && lstatSync(join(home, p), { throwIfNoEntry: false })?.isDirectory()) rmSync(join(home, p), { recursive: true })
     if (!lstatSync(join(home, p), { throwIfNoEntry: false })) symlinkSync(join(real, p), join(home, p))
   }
   await makeKeychain(realpathSync(home))
@@ -79,9 +96,10 @@ export async function isolatedCommand(name: string, dir: string, source: string,
   const profile = ['(version 1)', '(allow default)', '(deny file-write*)',
     `(allow file-write* ${paths(['/dev', '/private/tmp', '/private/var/tmp', '/private/var/folders'])})`,
     `(deny file-write* ${paths([realpathSync(source)])})`,
-    `(allow file-write* ${paths([realpathSync(dir), home, ...SHARED.map(p => realpathSync(join(real, p)))])})`,
+    `(allow file-write* ${paths([realpathSync(dir), home, ...SHARED.map(p => realpathSync(join(real, p))), ...movedCache(real)])})`,
     '(deny file-read* (regex #"/VBCSCompiler[.]dll$"))',
     '(deny signal)', '(allow signal (target same-sandbox))',
     '(deny lsopen)', '(deny appleevent-send)', '(deny mach-lookup (global-name "com.apple.pasteboard.1"))'].join('\n')
-  return { cmd: '/usr/bin/sandbox-exec', args: ['-p', profile, bin, '-useTestPrefs', ...args], env: { ...process.env, ...gitLogin(real), HOME: home, CFFIXED_USER_HOME: home } }
+  // NODE_COMPILE_CACHE 는 bin/unity-rt 가 정한 것이다. Unity 패키지 관리자도 Node 라 이 폴더에 쓰려고 한다
+  return { cmd: '/usr/bin/sandbox-exec', args: ['-p', profile, bin, '-useTestPrefs', ...args], env: { ...process.env, NODE_COMPILE_CACHE: undefined, ...gitLogin(real), HOME: home, CFFIXED_USER_HOME: home } }
 }

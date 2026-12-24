@@ -10,8 +10,13 @@ if ! command -v node >/dev/null 2>&1; then
   echo "[rt] Node.js 가 없음. 22.18 이상을 설치한 뒤 다시 실행" >&2
   exit 1
 fi
-if ! node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)'; then
-  echo "[rt] Node.js $(node --version) 은 지원하지 않음. 22.18 이상이 필요" >&2
+version=$(node --version)
+major=${version#v} minor=${version#*.}
+major=${major%%.*} minor=${minor%%.*}
+if [ "$major" -lt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -lt 18 ]; }; then
+  echo "[rt] Node.js $version 은 지원하지 않음. 22.18 이상이 필요" >&2
   exit 1
 fi
+# TypeScript 를 바꾼 결과를 저장해 두고 다시 쓴다. 명령마다 0.05초쯤 빨라진다 (실측)
+export NODE_COMPILE_CACHE="${UNITY_RT_HOME:-$HOME/.unity-rt}/cache"
 exec node "$(dirname "$self")/rt.ts" "$@"
