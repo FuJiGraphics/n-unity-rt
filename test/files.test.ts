@@ -26,9 +26,9 @@ test('자모가 분리된 한글 이름은 입력한 이름과 같게 본다', (
 test('macOS 기본 rsync 로 한글 파일 이름을 그대로 얻는다', mac, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'unity-rt-test-'))
   mkdirSync(join(dir, '원본/스크립트'), { recursive: true })
-  mkdirSync(join(dir, '사본'))
+  mkdirSync(join(dir, '포크'))
   writeFileSync(join(dir, '원본/스크립트/플레이어 [1].cs'), '')
-  const r = await run('rsync', ['-rlpt', '-8', '--itemize-changes', `${dir}/원본/`, `${dir}/사본/`])
+  const r = await run('rsync', ['-rlpt', '-8', '--itemize-changes', `${dir}/원본/`, `${dir}/포크/`])
   removePath(dir)
   assert.deepEqual(parseRsync(r.stdout), [{ path: '스크립트/플레이어 [1].cs', kind: 'copy' }])
 })

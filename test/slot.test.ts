@@ -1,4 +1,4 @@
-// 사본을 가볍게 켜는 판단
+// 포크를 가볍게 켜는 판단
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'

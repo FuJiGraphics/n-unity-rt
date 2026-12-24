@@ -223,8 +223,8 @@ export async function serveViewer(name: string, port: number): Promise<void> {
   let rounds = 0, tendedAt = Date.now()
   /**
    * [자동으로 끄고 지우기]
-   * - 에디터를 먼저 끄고, 더 오래 쓰지 않으면 사본을 지운다. 남겨 둘 사본(copyLife)이면 이 서버만 끝난다
-   * - 쓰던 세션이 살아 있으면 사본만 지우고 기다린다. 다시 쓰면 고친 파일까지 넣어 새로 만든다
+   * - 에디터를 먼저 끄고, 더 오래 쓰지 않으면 포크를 지운다. 남겨 둘 포크(copyLife)이면 이 서버만 끝난다
+   * - 쓰던 세션이 살아 있으면 포크만 지우고 기다린다. 다시 쓰면 고친 파일까지 넣어 새로 만든다
    */
   async function tend(): Promise<void> {
     // 컴퓨터가 잠들었다 깨면 그동안을 쓰지 않은 시간으로 세지 않는다
@@ -238,7 +238,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
     const hung = () => editorAlive && last && refusedAt > 0 && Date.now() - refusedAt > REFUSED_LIMIT_MS
     const decideStop = async () => hung() ? { what: 'editor' as const, why: 'Unity 가 응답하지 않아 껐어요.' } : stopReason(name, editorAlive, watching(), goneAt)
     const due = await decideStop()
-    // 사본을 이미 지웠거나 남겨 둘 것이면 쓰던 세션이 끝나기만 기다린다
+    // 포크를 이미 지웠거나 남겨 둘 것이면 쓰던 세션이 끝나기만 기다린다
     const nothing = due?.what === 'copy' && (!slot.created || !copyExpired(slot)) && (await liveOwners(name)).length > 0
     // 컴파일, Play 뒤에 패키지가 프로세스를 다시 띄울 수 있어 포트는 계속 확인한다
     const checkPorts = editorAlive && ++rounds % 4 === 0
@@ -249,7 +249,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
     try {
       const now = loadSlot(name)
       if (checkPorts) await verifySlotPorts(now)
-      // 이 순서로 본다. 그 뒤에 세션이 끝나면 사본만 지우고 유예 시간을 센다
+      // 이 순서로 본다. 그 뒤에 세션이 끝나면 포크만 지우고 유예 시간을 센다
       const live = (await liveOwners(name)).length
       goneAt = await ownersGone(name) ? goneAt ?? Date.now() : undefined
       editorAlive = await isAlive(now.editorPid, now.project)
@@ -270,7 +270,7 @@ export async function serveViewer(name: string, port: number): Promise<void> {
       try { await work() } catch (e) {
         const message = (e as Error).message
         log(`오류: ${message}`)
-        if (message.startsWith('슬롯 없음')) await close('사본을 지웠어요.')
+        if (message.startsWith('슬롯 없음')) await close('포크를 지웠어요.')
       }
       await sleep(interval())
     }

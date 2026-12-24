@@ -1,4 +1,4 @@
-// 제목 메모가 사본을 지운 뒤에도 남고 다른 프로젝트와 섞이지 않는지
+// 제목 메모가 포크를 지운 뒤에도 남고 다른 프로젝트와 섞이지 않는지
 import assert from 'node:assert/strict'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -14,7 +14,7 @@ after(() => removePath(home))
 const slotOf = (name: string, product: string, source = `/${product}`) => ({ name, product, source })
 const text = (name: string, product: string) => readMemo(slotOf(name, product))?.text
 
-test('메모는 사본마다 하나이고, 새로 쓰면 바뀌고 빈 글이면 지워진다', () => {
+test('메모는 포크마다 하나이고, 새로 쓰면 바뀌고 빈 글이면 지워진다', () => {
   const slot = slotOf('게임', '가')
   assert.equal(readMemo(slot), undefined)
   writeMemo(slot, '')

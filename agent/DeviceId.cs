@@ -1,4 +1,4 @@
-// 사본의 기기 ID 를 사용자 에디터와 다르게 만든다 (device_id.c)
+// 포크의 기기 ID 를 사용자 에디터와 다르게 만든다 (device_id.c)
 using System;
 using System.IO;
 using System.Reflection;

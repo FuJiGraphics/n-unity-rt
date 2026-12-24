@@ -1,10 +1,10 @@
-// 안 쓰는 사본 지우기. 사용자가 정리하지 않는다
-// - 두는 시간은 life.ts 의 copyLife 가 정한다. 다음에 쓸 사본은 프로젝트마다 하나를 남기고, 삭제 방지를 켠 것은 지우지 않는다
+// 안 쓰는 포크 지우기. 사용자가 정리하지 않는다
+// - 두는 시간은 life.ts 의 copyLife 가 정한다. 다음에 쓸 포크는 프로젝트마다 하나를 남기고, 삭제 방지를 켠 것은 지우지 않는다
 // - 시간이 지나면 화면 서버가 지운다 (view.ts 의 tend)
-//   1. 쓰던 세션이 살아 있음: 사본만 지운다 (discardCopy). 다시 쓰면 고친 파일까지 넣어 새로 만든다
+//   1. 쓰던 세션이 살아 있음: 포크만 지운다 (discardCopy). 다시 쓰면 고친 파일까지 넣어 새로 만든다
 //   2. 쓰던 세션이 모두 끝남: 슬롯을 통째로 지운다 (removeSlot)
 // - 화면 서버가 이미 끝난 것은 다음에 Unity 를 켤 때 지운다 (tidy)
-// - 사본에서 고친 파일은 지우기 전에 항상 보관한다
+// - 포크에서 고친 파일은 지우기 전에 항상 보관한다
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
@@ -33,7 +33,7 @@ export async function emptyTrash(): Promise<void> {
   else await startDetached('sh', ['-c', 'rm -rf "$@" || { chmod -R u+w "$@"; rm -rf "$@"; }', 'sh', ...left])
 }
 
-// 사본을 지우는 동안 고친 파일을 두는 곳
+// 포크를 지우는 동안 고친 파일을 두는 곳
 // - original: 지울 때의 원본 내용 해시. 원본에 없던 파일이면 null, 그때 이미 원본이 바뀌어 있었으면 'changed'
 type Saved = { path: string, original: string | null }
 const savedDir = (name: string) => join(slotDir(name), 'saved')
@@ -49,10 +49,10 @@ function originalHash(slot: Slot, path: string): string | null {
 }
 
 /**
- * [사본만 지우기]
+ * [포크만 지우기]
  * - 잠금 안에서, 에디터가 꺼진 뒤에 부른다. 슬롯은 남아 다음 명령이나 화면의 다시 켜기로 이어진다
- * - 사본이 있던 자리에 안내 파일을 둔다. 사본 경로를 기억하는 AI 가 없는 폴더를 새로 만들어 파일을 쓰면,
- *   사본을 다시 만들 때 그 파일이 사라진다
+ * - 포크가 있던 자리에 안내 파일을 둔다. 포크 경로를 기억하는 AI 가 없는 폴더를 새로 만들어 파일을 쓰면,
+ *   포크를 다시 만들 때 그 파일이 사라진다
  */
 export async function discardCopy(name: string): Promise<void> {
   const slot = loadSlot(name)
@@ -65,14 +65,14 @@ export async function discardCopy(name: string): Promise<void> {
   // 보관하는 사이 삭제 방지를 켰을 수 있다. 여기부터 옮길 때까지는 끊기지 않는다
   assertRemovable(name)
   writeAtomic(savedFile(name), JSON.stringify(edits.map((path): Saved => ({ path, original: changed(path) ? 'changed' : originalHash(slot, path) }))))
-  // Windows 에서는 다른 프로그램이 사본의 파일을 열고 있으면 실패한다. 그때는 사본이 있는 채로 둔다
+  // Windows 에서는 다른 프로그램이 포크의 파일을 열고 있으면 실패한다. 그때는 포크가 있는 채로 둔다
   moveToTrash(slot.project)
   updateSlot(name, { created: false, imported: undefined, lastStartMs: undefined })
-  writeFileSync(slot.project, `쓰지 않아 지운 사본. 다시 만들기: unity-rt open ${name}\n고친 파일은 그대로 다시 들어감\n`)
+  writeFileSync(slot.project, `쓰지 않아 지운 포크. 다시 만들기: unity-rt open ${name}\n고친 파일은 그대로 다시 들어감\n`)
 }
 
 /**
- * [사본을 만들고 전에 고친 파일 넣기]
+ * [포크를 만들고 전에 고친 파일 넣기]
  * - 잠금 안에서 부른다. 아래 파일은 넣지 않고 보관한 뒤 slot.leftOut 에 적는다
  *   1. 그사이 원본이 바뀐 파일. 넣으면 원본의 새 코드를 옛 코드로 가린다
  *   2. 심볼릭 링크 폴더 안의 파일. 쓰면 원본이 바뀐다
@@ -98,7 +98,7 @@ export async function makeCopy(name: string): Promise<{ restored: string[], warn
 
 /**
  * [다시 넣을 파일을 보관 폴더로 옮기기]
- * - 잠금 안에서 부른다. 다른 세션이 고친 파일을 새 세션의 사본에 넣지 않을 때 쓴다
+ * - 잠금 안에서 부른다. 다른 세션이 고친 파일을 새 세션의 포크에 넣지 않을 때 쓴다
  */
 export async function archiveSaved(name: string): Promise<string | undefined> {
   const backup = await backupFiles(name, readSaved(name).map(s => s.path), savedDir(name))
@@ -118,7 +118,7 @@ export function assertRemovable(name: string): void {
 /**
  * [슬롯을 통째로 지우기]
  * - 잠금 안에서, 에디터가 꺼진 뒤에 부른다. 로그인 정보와 게임 저장 파일은 이름별로 남는다 (작고, 다시 로그인하지 않아도 된다)
- * - 반환값: 사본에서 고친 파일을 보관한 폴더
+ * - 반환값: 포크에서 고친 파일을 보관한 폴더
  */
 export async function removeSlot(name: string): Promise<string | undefined> {
   assertRemovable(name)
@@ -144,8 +144,8 @@ export async function removeSlot(name: string): Promise<string | undefined> {
 }
 
 /**
- * [사본 파일을 고치는 중인지]
- * - AI 가 rt 명령 없이 사본 파일만 고치고 있을 수 있다
+ * [포크 파일을 고치는 중인지]
+ * - AI 가 rt 명령 없이 포크 파일만 고치고 있을 수 있다
  */
 export async function editedRecently(slot: Slot): Promise<boolean> {
   return (await copyEdits(slot)).some(p => Date.now() - statSync(join(slot.project, p)).ctimeMs < COPY_MS)
@@ -174,11 +174,11 @@ async function tidySlot(name: string, now: boolean): Promise<Tidied | undefined>
     if (owners.length > 0) {
       if (!viewer && idle && slot.created) {
         await discardCopy(name)
-        return { name, removed: false, why: '쓰는 세션이 있어 사본만 지움. 다시 쓰면 새로 만듦' }
+        return { name, removed: false, why: '쓰는 세션이 있어 포크만 지움. 다시 쓰면 새로 만듦' }
       }
       return { name, removed: false, why: owners.some(o => o.pid === me?.pid) ? `이 세션이 쓰는 중. 지우기: unity-rt clean ${name}` : '다른 세션이 쓰는 중' }
     }
-    if (!now && (viewer || !idle)) return { name, removed: false, why: copyLife(slot) > COPY_MS ? '다음에 쓸 사본이라 남겨 둠' : '곧 자동으로 지워짐' }
+    if (!now && (viewer || !idle)) return { name, removed: false, why: copyLife(slot) > COPY_MS ? '다음에 쓸 포크라 남겨 둠' : '곧 자동으로 지워짐' }
     await stopViewer(slot)
     return { name, removed: true, backup: await removeSlot(name) }
   } catch (e) {

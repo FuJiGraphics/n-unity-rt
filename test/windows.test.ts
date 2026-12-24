@@ -200,7 +200,7 @@ windows('복사하는 사이 바뀐 데이터베이스는 다시 복사한다', 
   assert.ok([number, number % 250 + 1].includes(copy[size - 1]), `번호 ${number}, 내용 ${copy[size - 1]}`)
 })
 
-windows('링크로 넣은 폴더는 내용을 복사하므로 사본에서 고쳐도 원본이 바뀌지 않는다', async () => {
+windows('링크로 넣은 폴더는 내용을 복사하므로 포크에서 고쳐도 원본이 바뀌지 않는다', async () => {
   const shared = join(base, '공용')
   write(join(shared, 'Boot.cs'), '공용 코드'); write(join(shared, 'Util.cs'), '공용')
   const { source, project } = await fake('링크', source => symlinkSync(shared, join(source, 'Assets/Shared'), 'junction'))
@@ -209,12 +209,12 @@ windows('링크로 넣은 폴더는 내용을 복사하므로 사본에서 고�
   write(join(shared, 'Util.cs'), '새 공용 코드'); write(join(shared, '안/New.cs'), '새 파일')
   const r = await syncSlot(loadSlot('링크'), true)
   assert.deepEqual([r.kept, r.changed.sort()], [['Assets/Shared/Boot.cs'], ['Assets/Shared/Util.cs', 'Assets/Shared/안/New.cs']])
-  // 사본에 링크를 만들었으면 링크만 지운다
+  // 포크에 링크를 만들었으면 링크만 지운다
   const outside = join(base, '바깥 에셋')
   write(join(outside, 'x.txt'), 'x')
-  symlinkSync(outside, join(project, 'Assets/사본 링크'), 'junction')
+  symlinkSync(outside, join(project, 'Assets/포크 링크'), 'junction')
   await syncSlot(loadSlot('링크'), false)
-  assert.deepEqual([existsSync(join(project, 'Assets/사본 링크')), read(join(outside, 'x.txt')), read(join(project, 'Assets/Shared/Boot.cs'))], [false, 'x', '공용 코드'])
+  assert.deepEqual([existsSync(join(project, 'Assets/포크 링크')), read(join(outside, 'x.txt')), read(join(project, 'Assets/Shared/Boot.cs'))], [false, 'x', '공용 코드'])
   removePath(join(source, 'Assets/Shared'))
   await syncSlot(loadSlot('링크'), false)
   assert.equal(existsSync(join(project, 'Assets/Shared')), false)
@@ -234,7 +234,7 @@ windows('대소문자만 바꾼 이름은 바뀐 것으로 보지 않고, 파일
   assert.deepEqual((await syncSlot(loadSlot('이름'), false)).touched, [])
 })
 
-windows('사본 Unity 가 불러온 플러그인도 바꾼다', async () => {
+windows('포크 Unity 가 불러온 플러그인도 바꾼다', async () => {
   const dll = readFileSync(here('agent/device-id.dll'))
   const { source, project } = await fake('플러그인', source => write(join(source, 'Assets/Plugins/a.dll'), dll))
   const unity = await hold(`Add-Type -Namespace N -Name K -MemberDefinition '[DllImport("kernel32", CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibraryW(string path);'; if ([N.K]::LoadLibraryW('${join(project, 'Assets/Plugins/a.dll')}') -eq 0) { exit 1 }`)
@@ -247,7 +247,7 @@ windows('사본 Unity 가 불러온 플러그인도 바꾼다', async () => {
   await release(unity)
 })
 
-windows('다른 프로그램이 쓰는 사본은 지우지 않고 그대로 둔다', async () => {
+windows('다른 프로그램이 쓰는 포크는 지우지 않고 그대로 둔다', async () => {
   const { project } = await fake('사용 중')
   const user = await hold('$null', join(project, 'Assets'))
   await assert.rejects(discardCopy('사용 중'), /다른 프로그램이 쓰고 있어/)
@@ -257,7 +257,7 @@ windows('다른 프로그램이 쓰는 사본은 지우지 않고 그대로 둔�
   assert.equal(loadSlot('사용 중').created, false)
 })
 
-windows('지운 사본의 읽기 전용 파일까지 뒤에서 지우고, 쓰는 중인 것과 링크가 가리키는 곳은 두고 간다', async () => {
+windows('지운 포크의 읽기 전용 파일까지 뒤에서 지우고, 쓰는 중인 것과 링크가 가리키는 곳은 두고 간다', async () => {
   const outside = join(base, '지우면 안 됨'), left = async (count: number) => { for (let i = 0; i < 100 && readdirSync(TRASH).length > count; i++) await sleep(100); return readdirSync(TRASH) }
   write(join(outside, 'x.txt'), 'x')
   write(join(TRASH, '1/a.txt'), 'a')
@@ -282,7 +282,7 @@ windows('쓴 시각은 다시 쓸 때마다 바뀐다', async () => {
 
 // ---------------- 전용 홈 ----------------
 
-windows('홈은 사본마다 다르고, 라이선스와 패키지 폴더만 실제 홈과 같다', async () => {
+windows('홈은 포크마다 다르고, 라이선스와 패키지 폴더만 실제 홈과 같다', async () => {
   process.env.NODE_COMPILE_CACHE = base
   const { cmd, args, env } = await isolatedCommand('하나', base, base, 'powershell', ['-NoProfile', '-Command', `[Console]::OutputEncoding = [Text.Encoding]::UTF8; foreach ($f in 'UserProfile', 'LocalApplicationData', 'ApplicationData', 'MyDocuments', 'Desktop') { [Environment]::GetFolderPath($f) }`])
   delete process.env.NODE_COMPILE_CACHE

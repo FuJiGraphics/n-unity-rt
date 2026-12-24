@@ -1,5 +1,5 @@
-// 슬롯: 원본 프로젝트의 사본(macOS 는 APFS clone) + 그 사본을 연 batchmode 에디터
-// 원본 프로젝트는 읽기만 한다. pipeline 패키지와 에이전트는 사본에만 설치한다
+// 슬롯: 원본 프로젝트의 포크(macOS 는 APFS clone) + 그 포크를 연 batchmode 에디터
+// 원본 프로젝트는 읽기만 한다. pipeline 패키지와 에이전트는 포크에만 설치한다
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { AGENT_ASSET, AGENT_CONFIG, AGENT_PACKAGE, agentPort, installAgent, movePort, tellAgent } from './agent.ts'
@@ -10,12 +10,12 @@ import { cliError, editorAppPath, editorBinary, projectEditorVersion, unity } fr
 import { assertSpace, type Change, copyTree, copyWritable, mirror, search, tree } from './windows.ts'
 
 const SLOTS = join(RT_HOME, 'slots')
-// 사본에서 직접 고친 파일을 보관하는 곳. 사본을 지워도 남는다
+// 포크에서 직접 고친 파일을 보관하는 곳. 포크를 지워도 남는다
 export const EDITS = join(RT_HOME, 'edits')
 
-// 사본에 가져갈 폴더. Temp, Logs, .git 은 가져가지 않는다
+// 포크에 가져갈 폴더. Temp, Logs, .git 은 가져가지 않는다
 const CLONE_DIRS = ['Assets', 'Packages', 'ProjectSettings', 'Library', 'UserSettings']
-// 원본 에디터의 실행 흔적. 남아 있으면 사본 에디터가 원본 에디터와 포트, 잠금을 다툰다
+// 원본 에디터의 실행 흔적. 남아 있으면 포크 에디터가 원본 에디터와 포트, 잠금을 다툰다
 const STALE_FILES = ['Library/EditorInstance.json', 'Library/ilpp.pid', 'Library/Pipeline/.unity-pipeline-port', AGENT_CONFIG]
 
 export type Slot = {
@@ -23,9 +23,9 @@ export type Slot = {
   source: string
   project: string
   editorVersion: string
-  // 사본이 있는지. 안 써서 지웠거나 만들다가 끊겼으면 false 이고, 다음에 켤 때 다시 만든다
+  // 포크가 있는지. 안 써서 지웠거나 만들다가 끊겼으면 false 이고, 다음에 켤 때 다시 만든다
   created: boolean
-  // 사본을 만들고 처음 켜기까지 끝났는지. 끝났으면 다른 사본을 만들 때 Library 를 가져온다 (library.ts)
+  // 포크를 만들고 처음 켜기까지 끝났는지. 끝났으면 다른 포크를 만들 때 Library 를 가져온다 (library.ts)
   imported?: boolean
   editorPid?: number
   // 에디터를 켠 rt 버전. 에이전트가 그 버전이다
@@ -34,11 +34,11 @@ export type Slot = {
   burstOff?: boolean
   // 켜는 중이면 있다. pid 는 켜고 있는 rt
   starting?: { at: number, pid: number, step: string }
-  // 사본이 있을 때 켜는 데 걸린 시간. 화면에서 "보통 N초" 로 보여 준다. 사본을 새로 만들 때는 훨씬 오래 걸려 쓰지 않는다
+  // 포크가 있을 때 켜는 데 걸린 시간. 화면에서 "보통 N초" 로 보여 준다. 포크를 새로 만들 때는 훨씬 오래 걸려 쓰지 않는다
   lastStartMs?: number
   stopped?: { at: number, why: string }
   failed?: { at: number, title: string, hint: string, detail: string }
-  // 사본을 새로 만들 때 다시 넣지 못한 고친 파일
+  // 포크를 새로 만들 때 다시 넣지 못한 고친 파일
   // - AI 의 다음 명령이 실패하며 알리고(told), 그다음 명령에서 지운다. 있는 동안은 화면의 시작 버튼을 막는다
   leftOut?: { paths: string[], backups: string[], told?: boolean }
   viewerPid?: number
@@ -85,7 +85,7 @@ export function loadSlot(name: string): Slot {
     throw new Error(`슬롯 없음: ${name}. ${names.length ? `있는 슬롯: ${names.join(', ')}. ` : ''}열기: unity-rt open <프로젝트 폴더>${editsHint(name)}`)
   }
   const slot = JSON.parse(readFileSync(join(slotDir(name), 'slot.json'), 'utf8')) as Slot
-  // 0.1.7 이하가 만든 슬롯에는 created 가 없다. 사용자가 사본 폴더를 직접 지웠을 수도 있다
+  // 0.1.7 이하가 만든 슬롯에는 created 가 없다. 사용자가 포크 폴더를 직접 지웠을 수도 있다
   return { ...slot, created: (slot.created ?? true) && existsSync(join(slot.project, 'ProjectSettings')) }
 }
 
@@ -179,7 +179,7 @@ export function lastUsed(name: string): number {
 
 /**
  * [삭제 방지]
- * - 켠 사본은 자동 정리와 clean, close 가 지우지 않는다. 끄기 전까지 남는다
+ * - 켠 포크는 자동 정리와 clean, close 가 지우지 않는다. 끄기 전까지 남는다
  * - slot.json 과 다른 파일에 둔다. 화면과 명령이 동시에 slot.json 을 고치면 한쪽의 변경이 사라질 수 있다
  * - macOS 에서는 폴더 권한으로도 막는다. 삭제 방지를 모르는 0.3.0 이 다른 앱에서 아직 돌고 있으면 2시간 뒤에 지운다
  */
@@ -199,8 +199,8 @@ export async function setProtected(name: string, on: boolean): Promise<void> {
 }
 
 /**
- * [원본을 아직 반영하지 않은 사본]
- * - 전에 쓰고 남겨 둔 사본을 open 이 쓰기로 하면 표시하고, 원본과 맞추면(markSynced) 지운다
+ * [원본을 아직 반영하지 않은 포크]
+ * - 전에 쓰고 남겨 둔 포크를 open 이 쓰기로 하면 표시하고, 원본과 맞추면(markSynced) 지운다
  * - 그사이 open 이 끊기면 표시가 남는다. 다음 명령이 옛 코드와 이전 세션의 임시 코드로 실행하지 않게 한다
  */
 const staleFile = (name: string) => join(slotDir(name), 'stale')
@@ -220,7 +220,7 @@ const isAutoName = (name: string, base: string) => name === base || (name.starts
 /**
  * [이름 없이 열 때 고르는 순서]
  * - 기본 이름이 먼저다. 계정과 저장 파일이 이름별로 따로라, 되도록 같은 이름을 써야 이어진다. 나머지는 최근에 쓴 순서다
- * - 이름을 지어 열고 삭제 방지를 켠 사본은 뺀다. 사용자가 따로 쓰는 것이다. 이름을 붙이면 열린다
+ * - 이름을 지어 열고 삭제 방지를 켠 포크는 뺀다. 사용자가 따로 쓰는 것이다. 이름을 붙이면 열린다
  */
 export function slotsToReuse(source: string): string[] {
   const base = baseName(source)
@@ -228,7 +228,7 @@ export function slotsToReuse(source: string): string[] {
     .sort((a, b) => Number(b === base) - Number(a === base) || lastUsed(b) - lastUsed(a))
 }
 
-// ---------------- 사본 만들기 ----------------
+// ---------------- 포크 만들기 ----------------
 
 /**
  * [프로젝트 폴더 확인]
@@ -269,15 +269,15 @@ export async function registerSlot(source: string, name: string): Promise<boolea
   // APFS clone 은 같은 디스크 안에서만 된다. Windows 에서는 복사하므로 상관없다
   if (!WINDOWS && statSync(source).dev !== statSync(dir).dev) {
     removePath(dir)
-    throw new Error(`원본과 사본 폴더(${RT_HOME})가 다른 디스크에 있음. UNITY_RT_HOME 을 원본과 같은 디스크의 폴더로 지정`)
+    throw new Error(`원본과 포크 폴더(${RT_HOME})가 다른 디스크에 있음. UNITY_RT_HOME 을 원본과 같은 디스크의 폴더로 지정`)
   }
-  // 원본에 제품 이름이 없으면 Unity 가 폴더 이름으로 정한다. 다른 사본과 PlayerPrefs 를 같이 쓰지 않게 폴더 이름을 나눈다 (isolateProduct)
+  // 원본에 제품 이름이 없으면 Unity 가 폴더 이름으로 정한다. 다른 포크와 PlayerPrefs 를 같이 쓰지 않게 폴더 이름을 나눈다 (isolateProduct)
   const folder = existsSync(join(source, PROJECT_SETTINGS)) ? 'project' : `project${productSuffix(name)}`
   const slot: Slot = { name, source, project: join(dir, folder), editorVersion, created: false }
   const unlock = await lockSlot(name, () => {})
   try {
     if (slotExists(name)) { assertSource(name, source); return false }
-    // 슬롯이 지워진 뒤 AI 가 기억하던 사본 경로에 파일을 썼으면 폴더가 생겨 있다. 사본을 만들면서 지워지지 않게 옮긴다
+    // 슬롯이 지워진 뒤 AI 가 기억하던 포크 경로에 파일을 썼으면 폴더가 생겨 있다. 포크를 만들면서 지워지지 않게 옮긴다
     if (existsSync(slot.project)) {
       mkdirSync(join(EDITS, name), { recursive: true })
       rename(slot.project, newBackupDir(name))
@@ -289,10 +289,10 @@ export async function registerSlot(source: string, name: string): Promise<boolea
 }
 
 /**
- * [사본 만들기]
- * - 잠금 안에서 부른다. 이전에 중간에 끊긴 사본이 있으면 지우고 처음부터 만든다
+ * [포크 만들기]
+ * - 잠금 안에서 부른다. 이전에 중간에 끊긴 포크가 있으면 지우고 처음부터 만든다
  * - 다 만들었다는 표시(created)는 부르는 쪽이 한다. 보관한 파일까지 넣어야 끝난 것이다
- * - library: Library 를 가져올 곳 (library.ts). 다른 사본이면 패키지 설정도 가져온다. 이미 pipeline 이 들어 있어 다시 설치하지 않는다
+ * - library: Library 를 가져올 곳 (library.ts). 다른 포크면 패키지 설정도 가져온다. 이미 pipeline 이 들어 있어 다시 설치하지 않는다
  * - 반환값: 알려 줄 주의할 점
  */
 export async function createCopy(slot: Slot, library?: { project: string, copy: boolean }): Promise<string[]> {
@@ -306,7 +306,7 @@ export async function createCopy(slot: Slot, library?: { project: string, copy: 
   })
   const warnings = WINDOWS ? await copyFolders(folders, slot) : await cloneFolders(folders, slot)
   for (const f of STALE_FILES) removePath(join(slot.project, f))
-  // 사본에서 내용을 바꾸는 파일은 새로 쓴다. 심볼릭 링크면 원본이 바뀌고, 읽기 전용이면(Perforce 등) 바꿀 수 없다
+  // 포크에서 내용을 바꾸는 파일은 새로 쓴다. 심볼릭 링크면 원본이 바뀌고, 읽기 전용이면(Perforce 등) 바꿀 수 없다
   for (const f of [MANIFEST, LOCK, PROJECT_SETTINGS]) {
     const from = join(library?.copy && f !== PROJECT_SETTINGS ? library.project : slot.source, f)
     removePath(join(slot.project, f))
@@ -334,12 +334,12 @@ async function cloneFolders(folders: Folder[], slot: Slot): Promise<string[]> {
   }
   const found = await run('find', [join(slot.project, 'Assets'), join(slot.project, 'Packages'), '-type', 'l'])
   const links = found.stdout.split('\n').filter(Boolean).map(l => l.slice(slot.project.length + 1))
-  return links.length > 0 ? [`심볼릭 링크라 원본과 같은 파일이므로 사본에서도 고치면 안 됨: ${links.slice(0, 10).join(', ')}`] : []
+  return links.length > 0 ? [`심볼릭 링크라 원본과 같은 파일이므로 포크에서도 고치면 안 됨: ${links.slice(0, 10).join(', ')}`] : []
 }
 
 /**
  * [Windows 에서 폴더 복사]
- * - 링크가 가리키는 내용까지 복사하므로 사본에 링크가 남지 않는다
+ * - 링크가 가리키는 내용까지 복사하므로 포크에 링크가 남지 않는다
  */
 async function copyFolders(folders: Folder[], slot: Slot): Promise<string[]> {
   await assertSpace(folders.map(f => f.from), slotDir(slot.name))
@@ -363,9 +363,9 @@ const PIPELINE_CONFIG = 'UserSettings/Packages/com.unity.pipeline/EditorPipeline
 const PIPELINE_PORT_FILE = 'Library/Pipeline/.unity-pipeline-port'
 
 /**
- * [사본 Pipeline 서버 포트 고정]
+ * [포크 Pipeline 서버 포트 고정]
  * - 자동 배정(7800-7849)을 쓰면 사용자 에디터의 포트를 가릴 수 있다
- *   (예: 사용자 에디터가 *:7800, 사본이 127.0.0.1:7800 을 열면 127.0.0.1:7800 접속이 사본으로 간다. 2026-12-18 실제 발생)
+ *   (예: 사용자 에디터가 *:7800, 포크가 127.0.0.1:7800 을 열면 127.0.0.1:7800 접속이 포크로 간다. 2026-12-18 실제 발생)
  * - 그래서 OS 가 준 임시 포트를 m_Port 로 지정한다. 다른 설정 값은 유지한다
  */
 async function pinPipelinePort(project: string): Promise<void> {
@@ -477,16 +477,16 @@ export function editorExitReason(slot: Slot): { title: string, hint: string, det
   const packages = from(/An error occurred while resolving packages/i, 12)
   if (packages) return { title: '패키지를 불러오지 못함', hint: '원본 프로젝트의 패키지 설정을 확인해 주세요', detail: packages }
   const locked = from(/another Unity instance is running with this project open/i, 2)
-  if (locked) return { title: '이미 열려 있음', hint: '같은 사본을 연 Unity 를 닫아 주세요', detail: locked }
+  if (locked) return { title: '이미 열려 있음', hint: '같은 포크를 연 Unity 를 닫아 주세요', detail: locked }
   const crash = from(/Native Crash Reporting|Received signal SIG|Aborting batchmode due to|^Crash!!!/i, 5)
   return { title: 'Unity 가 꺼짐', hint: '채팅에 아래 내용을 알려 주세요', detail: crash || lines.filter(l => l.trim()).slice(-8).join('\n') || `로그 없음: ${file}` }
 }
 
 /**
- * [사본 포트가 다른 프로그램의 포트를 가리지 않는지 확인]
- * - 사본이 127.0.0.1 로 연 포트를 다른 프로그램도 열고 있으면 충돌. 그 프로그램이 *:포트 로 열었으면 127.0.0.1 접속이 모두 사본으로 온다 (실측)
- * - 사본이 *:포트 로 연 것은 제외한다. 다른 프로그램이 127.0.0.1 로 연 포트의 접속을 가져오지 않는다 (실측). Unity 가 켤 때 스스로 여는 포트(34999 등)가 이렇다
- * - 에이전트 포트면 다른 포트로 옮긴다. 그 밖의 포트면 사본 에디터를 끄고 이유를 남긴다
+ * [포크 포트가 다른 프로그램의 포트를 가리지 않는지 확인]
+ * - 포크가 127.0.0.1 로 연 포트를 다른 프로그램도 열고 있으면 충돌. 그 프로그램이 *:포트 로 열었으면 127.0.0.1 접속이 모두 포크로 온다 (실측)
+ * - 포크가 *:포트 로 연 것은 제외한다. 다른 프로그램이 127.0.0.1 로 연 포트의 접속을 가져오지 않는다 (실측). Unity 가 켤 때 스스로 여는 포트(34999 등)가 이렇다
+ * - 에이전트 포트면 다른 포트로 옮긴다. 그 밖의 포트면 포크 에디터를 끄고 이유를 남긴다
  */
 export async function verifySlotPorts(slot: Slot): Promise<void> {
   const [tree, all] = await Promise.all([processGroup(slot.editorPid, slot.project), listenSockets()])
@@ -494,7 +494,7 @@ export async function verifySlotPorts(slot: Slot): Promise<void> {
   for (const mine of all.filter(s => tree.includes(s.pid) && s.addr !== '*')) {
     for (const other of all) {
       if (tree.includes(other.pid) || other.port !== mine.port) continue
-      clashes.push({ port: mine.port, text: `포트 ${mine.port}: 사본 pid ${mine.pid} (${mine.addr}), 다른 pid ${other.pid} (${other.addr})` })
+      clashes.push({ port: mine.port, text: `포트 ${mine.port}: 포크 pid ${mine.pid} (${mine.addr}), 다른 pid ${other.pid} (${other.addr})` })
     }
   }
   if (clashes.length === 0) return
@@ -502,14 +502,14 @@ export async function verifySlotPorts(slot: Slot): Promise<void> {
   if (clashes.every(c => c.port === own)) return movePort(slot)
   const detail = [...new Set(clashes.map(c => c.text))].join('\n')
   await stopEditor(slot.name, '다른 프로그램과 포트가 겹쳐 껐어요.')
-  throw new Error(`다른 프로그램의 포트와 겹쳐 사본 에디터를 종료함 (다른 프로그램의 연결을 막지 않으려고)\n${detail}`)
+  throw new Error(`다른 프로그램의 포트와 겹쳐 포크 에디터를 종료함 (다른 프로그램의 연결을 막지 않으려고)\n${detail}`)
 }
 
 /**
  * [에디터 종료]
- * - 잠금 안에서 부른다. 사본 에디터와 사본에서 실행된 자식 프로세스만 끈다
+ * - 잠금 안에서 부른다. 포크 에디터와 포크에서 실행된 자식 프로세스만 끈다
  *   (에디터만 끄면 패키지가 띄운 자식이 남아 포트를 계속 잡는다. 실측: 180초)
- * - 10초 안에 끝나지 않으면 강제 종료한다. 사본이라 저장할 것이 없다
+ * - 10초 안에 끝나지 않으면 강제 종료한다. 포크라 저장할 것이 없다
  */
 export async function stopEditor(name: string, why: string): Promise<void> {
   const slot = loadSlot(name)
@@ -523,21 +523,21 @@ export async function stopEditor(name: string, why: string): Promise<void> {
   updateSlot(name, { editorPid: undefined, editorRt: undefined, starting: undefined, stopped: { at: Date.now(), why } })
 }
 
-// ---------------- 사본에서 바꾸는 것 ----------------
+// ---------------- 포크에서 바꾸는 것 ----------------
 
 const PROJECT_SETTINGS = 'ProjectSettings/ProjectSettings.asset'
 const MANIFEST = 'Packages/manifest.json'
 const LOCK = 'Packages/packages-lock.json'
 
 /**
- * [사본의 PlayerPrefs 를 원본과 분리]
+ * [포크의 PlayerPrefs 를 원본과 분리]
  * - PlayerPrefs 파일(~/Library/Preferences/unity.<회사>.<제품>.plist)은 전용 홈을 줘도 실제 홈에 저장된다 (실측). Windows 에서는 레지스트리다.
  *   이름이 회사, 제품으로 정해지므로 제품 이름을 바꿔야 원본 에디터와 로그인 정보가 섞이지 않는다
- * - 원본 ProjectSettings.asset 의 productName 에 슬롯 이름을 붙여 사본에 쓴다. 다른 줄은 원본 그대로
+ * - 원본 ProjectSettings.asset 의 productName 에 슬롯 이름을 붙여 포크에 쓴다. 다른 줄은 원본 그대로
  * - 0.3.0 은 ' (rt 이름)' 을 붙였다. 그때는 기기 ID 가 사용자 에디터와 같았으므로 저장된 로그인 정보를 이어받지 않게 다른 이름을 쓴다
- * - 한 번도 Unity 로 열지 않은 프로젝트에는 이 파일이 없다. Unity 가 사본 폴더 이름을 제품 이름으로 새로 만든다 (registerSlot 이 폴더 이름을 정한다).
+ * - 한 번도 Unity 로 열지 않은 프로젝트에는 이 파일이 없다. Unity 가 포크 폴더 이름을 제품 이름으로 새로 만든다 (registerSlot 이 폴더 이름을 정한다).
  *   필요한 줄만 있는 파일을 만들어 넣으면 다른 설정의 기본값이 달라진다 (실측)
- * - 반환값: 사본 파일을 바꿨으면 true
+ * - 반환값: 포크 파일을 바꿨으면 true
  */
 function isolateProduct(slot: Slot): boolean {
   if (!existsSync(join(slot.source, PROJECT_SETTINGS))) { updateSlot(slot.name, { product: 'DefaultCompany/project' }); return false }
@@ -555,14 +555,14 @@ function isolateProduct(slot: Slot): boolean {
   return true
 }
 
-// 사본에서 빼는 패키지. batchmode 사본에 필요 없고, 다른 에디터의 포트를 가리는 프로세스를 띄운다
+// 포크에서 빼는 패키지. batchmode 포크에 필요 없고, 다른 에디터의 포트를 가리는 프로세스를 띄운다
 // - com.unity.ai.assistant: relay 가 9001 부터 127.0.0.1 로만 빈 포트를 검사해, 다른 에디터가 *:포트 로 연 MCP 포트를 가린다 (2026-12-18 실측)
 const SLOT_EXCLUDED_PACKAGES = ['com.unity.ai.assistant']
 
 /**
- * [사본에서 빼거나 바꿀 패키지를 프로젝트가 쓰는지 검사]
+ * [포크에서 빼거나 바꿀 패키지를 프로젝트가 쓰는지 검사]
  * - 패키지의 asmdef 이름, rootNamespace, GUID 를 모아 원본 Assets 와 임베디드 패키지의 .cs, .asmdef, .asmref 에서 찾는다
- * - 쓰고 있으면 빼거나 바꿨을 때 사본 컴파일이 깨지므로 실패
+ * - 쓰고 있으면 빼거나 바꿨을 때 포크 컴파일이 깨지므로 실패
  */
 async function assertNotReferenced(slot: Slot, pkg: string): Promise<void> {
   const cache = join(slot.project, 'Library', 'PackageCache')
@@ -583,7 +583,7 @@ async function assertNotReferenced(slot: Slot, pkg: string): Promise<void> {
   const code = ['.cs', '.asmdef', '.asmref']
   const hits = WINDOWS ? await search(roots, name => code.some(c => name.endsWith(c)) ? text => [...needles].some(n => text.includes(n)) : undefined)
     : (await run('grep', ['-rlF', ...code.map(c => `--include=*${c}`), ...[...needles].flatMap(n => ['-e', n]), ...roots])).stdout.split('\n').filter(Boolean)
-  if (hits.length > 0) throw new Error(`사본에서 ${pkg} 를 빼거나 바꿀 수 없음. 프로젝트가 사용 중: ${hits.slice(0, 5).join(', ')}`)
+  if (hits.length > 0) throw new Error(`포크에서 ${pkg} 를 빼거나 바꿀 수 없음. 프로젝트가 사용 중: ${hits.slice(0, 5).join(', ')}`)
 }
 
 // rt 가 쓰는 Unity CLI 명령 형식(script eval --timeout 초 단위, 포트 설정 파일)을 갖춘 최소 pipeline 버전
@@ -598,7 +598,7 @@ function olderThan(version: string, other: string): boolean {
 
 /**
  * [원본의 pipeline 을 쓸지]
- * - 사본에 넣은 것보다 옛 버전이면 사본의 것을 둔다. 아니면 프로젝트 코드가 원본의 버전에 맞춰져 있을 수 있어 원본을 따른다
+ * - 포크에 넣은 것보다 옛 버전이면 포크의 것을 둔다. 아니면 프로젝트 코드가 원본의 버전에 맞춰져 있을 수 있어 원본을 따른다
  */
 function followsSourcePipeline(slot: Slot): boolean {
   const [theirs, mine] = [slot.source, slot.project].map(p => (JSON.parse(readFileSync(join(p, MANIFEST), 'utf8')) as { dependencies: Record<string, string | undefined> }).dependencies[PIPELINE])
@@ -606,9 +606,9 @@ function followsSourcePipeline(slot: Slot): boolean {
 }
 
 /**
- * [사본 pipeline 패키지 올리기]
- * - 원본에 옛 pipeline 이 있으면 사본도 그 버전을 쓴다. 0.7.0 은 script eval --timeout 을 ms 로 읽고 포트 설정 파일도 읽지 않는다 (실측)
- * - 사본에서만 최신으로 올린다. 프로젝트 코드가 pipeline 을 참조하면 올리면 깨질 수 있으므로 실패
+ * [포크 pipeline 패키지 올리기]
+ * - 원본에 옛 pipeline 이 있으면 포크도 그 버전을 쓴다. 0.7.0 은 script eval --timeout 을 ms 로 읽고 포트 설정 파일도 읽지 않는다 (실측)
+ * - 포크에서만 최신으로 올린다. 프로젝트 코드가 pipeline 을 참조하면 올리면 깨질 수 있으므로 실패
  */
 async function upgradePipeline(slot: Slot): Promise<void> {
   const manifest = JSON.parse(readFileSync(join(slot.project, 'Packages', 'manifest.json'), 'utf8'))
@@ -616,14 +616,14 @@ async function upgradePipeline(slot: Slot): Promise<void> {
   if (!version || !olderThan(version, PIPELINE_MIN)) return
   await assertNotReferenced(slot, PIPELINE)
   const r = await unity(['pipeline', 'upgrade', '--project-path', slot.project], 120_000)
-  if (!r.ok) throw new Error(`사본의 pipeline 패키지 업그레이드 실패 (${version}): ${cliError(r)}`)
+  if (!r.ok) throw new Error(`포크의 pipeline 패키지 업그레이드 실패 (${version}): ${cliError(r)}`)
 }
 
 /**
- * [사본 manifest 만들기]
- * - 원본 manifest 에 사본의 pipeline 항목을 더하고(원본에 더 새 것이 있으면 원본의 것) SLOT_EXCLUDED_PACKAGES 를 뺀다
- * - 프로젝트 밖을 가리키는 상대 경로 패키지(file:../...)는 원본 기준 절대 경로로 바꾼다. 사본에서는 없는 폴더가 된다
- * - 반환값: 사본 파일을 바꿨으면 true
+ * [포크 manifest 만들기]
+ * - 원본 manifest 에 포크의 pipeline 항목을 더하고(원본에 더 새 것이 있으면 원본의 것) SLOT_EXCLUDED_PACKAGES 를 뺀다
+ * - 프로젝트 밖을 가리키는 상대 경로 패키지(file:../...)는 원본 기준 절대 경로로 바꾼다. 포크에서는 없는 폴더가 된다
+ * - 반환값: 포크 파일을 바꿨으면 true
  */
 async function overrideManifest(slot: Slot): Promise<boolean> {
   const slotPath = join(slot.project, 'Packages', 'manifest.json')
@@ -648,9 +648,9 @@ async function overrideManifest(slot: Slot): Promise<boolean> {
 }
 
 /**
- * [사본 packages-lock.json 만들기]
- * - 원본이 고정한 버전(Git 주소 패키지의 커밋 등)을 그대로 쓰고, 사본에만 있는 것(pipeline 과 그것이 쓰는 패키지)을 더한다
- * - 반환값: 사본 파일을 바꿨으면 true
+ * [포크 packages-lock.json 만들기]
+ * - 원본이 고정한 버전(Git 주소 패키지의 커밋 등)을 그대로 쓰고, 포크에만 있는 것(pipeline 과 그것이 쓰는 패키지)을 더한다
+ * - 반환값: 포크 파일을 바꿨으면 true
  */
 function overrideLock(slot: Slot): boolean {
   const from = join(slot.source, LOCK), to = join(slot.project, LOCK)
@@ -665,14 +665,14 @@ function overrideLock(slot: Slot): boolean {
 
 // ---------------- 원본 변경 반영 ----------------
 
-// 원본 변경을 사본에 반영할 폴더. Library 는 사본 에디터 것이므로 가져오지 않는다
+// 원본 변경을 포크에 반영할 폴더. Library 는 포크 에디터 것이므로 가져오지 않는다
 const SYNC_DIRS = ['Assets', 'Packages', 'ProjectSettings']
 // 마지막으로 원본과 맞춘 때의 기록. 수정 시각이 맞춘 시각이고, 내용은 그때 원본에 있던 파일 목록이다
 const SYNCED_FILE = 'synced'
-// sync --keep 으로 남긴 사본 수정 파일 목록
+// sync --keep 으로 남긴 포크 수정 파일 목록
 const KEPT_FILE = 'kept.json'
 
-// 사본에 복사했지만 에디터가 아직 읽지 않은 파일이 있을 수 있음. 반영이 중간에 끊겨도 다음 sync 가 이어서 처리한다
+// 포크에 복사했지만 에디터가 아직 읽지 않은 파일이 있을 수 있음. 반영이 중간에 끊겨도 다음 sync 가 이어서 처리한다
 const IMPORT_FILE = 'import-pending'
 
 export function importPending(name: string): boolean {
@@ -688,8 +688,8 @@ type Synced = { at: number, files?: Set<string>, time: 'ctimeMs' | 'mtimeMs' }
 /**
  * [마지막으로 원본과 맞춘 때의 기록 읽기]
  * - files: 그때 원본에 있던 파일. 0.2.0 의 기록에는 없다
- * - time: 사본 파일이 바뀐 때를 보는 값. mv, cp -p, 압축 해제로 넣은 파일은 mtime 이 옛날 그대로라 ctime 을 본다
- * - 0.1.7 이하로 만든 사본은 기록이 없어 사본을 만든 시각과 비교한다. 복사한 파일의 ctime 은 모두 그보다 나중이라 mtime 을 본다
+ * - time: 포크 파일이 바뀐 때를 보는 값. mv, cp -p, 압축 해제로 넣은 파일은 mtime 이 옛날 그대로라 ctime 을 본다
+ * - 0.1.7 이하로 만든 포크는 기록이 없어 포크를 만든 시각과 비교한다. 복사한 파일의 ctime 은 모두 그보다 나중이라 mtime 을 본다
  */
 function readSynced(slot: Slot): Synced {
   const stamp = join(slotDir(slot.name), SYNCED_FILE)
@@ -724,7 +724,7 @@ export async function filesNamed(dir: string, end: string): Promise<string[]> {
   return (await run('find', [dir, '-name', `*${end}`])).stdout.split('\n').filter(Boolean)
 }
 
-// from: 원본에서 온 파일만 들어 있는 폴더. 사본을 막 만들었으면 사본, 반영한 뒤면 원본
+// from: 원본에서 온 파일만 들어 있는 폴더. 포크를 막 만들었으면 포크, 반영한 뒤면 원본
 async function markSynced(slot: Slot, from: string): Promise<void> {
   writeAtomic(join(slotDir(slot.name), SYNCED_FILE), JSON.stringify(await filesIn(from, SYNC_DIRS, true)))
   setStale(slot.name, false)
@@ -744,7 +744,7 @@ export function sourceChanges(slot: Slot): (path: string) => boolean {
 
 /**
  * [상위 폴더 자리에 있는 링크나 파일]
- * - Assets, Packages 자체는 보지 않는다. 원본에서 링크여도 사본에서는 실제 폴더다
+ * - Assets, Packages 자체는 보지 않는다. 원본에서 링크여도 포크에서는 실제 폴더다
  * - 반환값: 위에서부터 처음 만난, 폴더가 아닌 경로. 없으면 undefined
  */
 export function notFolderAbove(root: string, path: string): string | undefined {
@@ -759,7 +759,7 @@ export function notFolderAbove(root: string, path: string): string | undefined {
 
 /**
  * [되돌리지 않을 파일 정하기]
- * - 여기 있는 파일은 원본과 다르면 시각과 관계없이 사본에서 고친 것으로 본다
+ * - 여기 있는 파일은 원본과 다르면 시각과 관계없이 포크에서 고친 것으로 본다
  */
 export function setKept(name: string, paths: string[]): void {
   writeAtomic(join(slotDir(name), KEPT_FILE), JSON.stringify(paths))
@@ -805,16 +805,16 @@ export function changedRoot(slot: Pick<Slot, 'source' | 'project'>, dir: string,
   return at
 }
 
-// 원본의 것을 그대로 가져오지 않는 파일. 사본에 맞게 바꿔 쓰거나(overrideManifest, overrideLock, isolateProduct) 사본에만 있다
+// 원본의 것을 그대로 가져오지 않는 파일. 포크에 맞게 바꿔 쓰거나(overrideManifest, overrideLock, isolateProduct) 포크에만 있다
 const OWN_FILES = [MANIFEST, LOCK, PROJECT_SETTINGS, `Packages/${AGENT_PACKAGE}`]
 
 /**
- * [원본의 폴더를 사본에 반영]
+ * [원본의 폴더를 포크에 반영]
  * - at: dir 안에서 이 폴더만 본다
- * - keep: 사본의 것을 그대로 둘 파일. 원본에서 링크인 폴더를 사본에서 실제 폴더로 바꿔 고쳤으면 그 폴더를 통째로 둔다. 파일만 빼면 링크로 되돌리다 실패한다.
- *   Windows 사본에는 링크 대신 내용이 들어 있어 그 파일만 둔다
- * - .meta 는 지우지 않는다. 원본 에디터가 아직 안 만든 .meta 를 사본 에디터가 만들었을 수 있고, 지우면 매번 다시 임포트한다. 자산이 지워져 남은 .meta 는 Unity 가 refresh 때 지운다
- * - ProjectSettings 에는 사본 에디터가 스스로 만드는 파일이 있다. 지우면 만들고 지우기를 되풀이한다
+ * - keep: 포크의 것을 그대로 둘 파일. 원본에서 링크인 폴더를 포크에서 실제 폴더로 바꿔 고쳤으면 그 폴더를 통째로 둔다. 파일만 빼면 링크로 되돌리다 실패한다.
+ *   Windows 포크에는 링크 대신 내용이 들어 있어 그 파일만 둔다
+ * - .meta 는 지우지 않는다. 원본 에디터가 아직 안 만든 .meta 를 포크 에디터가 만들었을 수 있고, 지우면 매번 다시 임포트한다. 자산이 지워져 남은 .meta 는 Unity 가 refresh 때 지운다
+ * - ProjectSettings 에는 포크 에디터가 스스로 만드는 파일이 있다. 지우면 만들고 지우기를 되풀이한다
  * - 반환값: 바뀐 파일. dryRun 이면 반영하지 않고 알려 주기만 한다
  */
 async function reflect(slot: Slot, dir: string, dryRun: boolean, keep: string[], at = dir): Promise<Change[]> {
@@ -826,14 +826,14 @@ async function reflect(slot: Slot, dir: string, dryRun: boolean, keep: string[],
 
 async function rsync(slot: Slot, at: string, dryRun: boolean, remove: boolean, skip: string[]): Promise<Change[]> {
   // -8: 없으면 한글 파일 이름의 일부 바이트를 \#234 처럼 바꿔 출력해 경로를 알 수 없다 (macOS 기본 rsync, 실측)
-  // -a 에서 소유자, 그룹은 뺀다. 사본 폴더의 그룹이 다르면 모든 파일이 바뀐 것으로 나온다 (실측)
+  // -a 에서 소유자, 그룹은 뺀다. 포크 폴더의 그룹이 다르면 모든 파일이 바뀐 것으로 나온다 (실측)
   const args = ['-rlpt', '-8', '--filter', 'P *.meta', '--itemize-changes']
   if (remove) args.push('--delete')
   if (dryRun) args.push('-n')
   for (const s of skip) args.push('--exclude', escapeRsync(s.slice(at.length)))
   const copy = join(slot.project, at), apply = () => run('rsync', [...args, `${join(slot.source, at)}/`, `${copy}/`])
   let r = await apply(), done = r.stdout
-  // 0.4.2 까지는 원본에서 읽기 전용인 폴더를 사본에도 그대로 만들었다. 그 안의 파일은 바꾸거나 지울 수 없다
+  // 0.4.2 까지는 원본에서 읽기 전용인 폴더를 포크에도 그대로 만들었다. 그 안의 파일은 바꾸거나 지울 수 없다
   if (!r.ok && !dryRun && r.stderr.includes('Permission denied')) {
     await run('find', [copy, '-type', 'd', '!', '-perm', '-200', '-exec', 'chmod', 'u+w', '{}', '+'])
     r = await apply()
@@ -841,7 +841,7 @@ async function rsync(slot: Slot, at: string, dryRun: boolean, remove: boolean, s
     done += r.stdout
   }
   if (!r.ok) throw new Error(`원본 변경 반영 실패 (${at}): ${r.stderr.trim().split('\n').slice(0, 5).join('\n')}`)
-  // 원본의 폴더가 읽기 전용이면 사본도 그렇게 되돌아온다. 사본에서는 Unity 가 파일을 만들고, 다 쓰면 지울 수 있어야 한다
+  // 원본의 폴더가 읽기 전용이면 포크도 그렇게 되돌아온다. 포크에서는 Unity 가 파일을 만들고, 다 쓰면 지울 수 있어야 한다
   if (!dryRun) for (const [, folder] of r.stdout.matchAll(/^(?:\.d\S*p\S*|cd\S*) (.+)\/$/gm)) {
     const path = join(copy, folder), { mode } = statSync(path)
     if (!(mode & 0o200)) chmodSync(path, mode | 0o200)
@@ -850,7 +850,7 @@ async function rsync(slot: Slot, at: string, dryRun: boolean, remove: boolean, s
   return [...new Map(parseRsync(done).map(c => [c.path, { ...c, path: `${at}/${c.path}` }])).values()]
 }
 
-// 원본과 사본의 다른 점. 반영하지는 않는다
+// 원본과 포크의 다른 점. 반영하지는 않는다
 async function compare(slot: Slot): Promise<Change[]> {
   return (await Promise.all(SYNC_DIRS.map(d => reflect(slot, d, true, [])))).flat()
 }
@@ -858,18 +858,18 @@ async function compare(slot: Slot): Promise<Change[]> {
 export type SyncResult = {
   // 원본에서 바뀌어 반영한 파일
   changed: string[]
-  // 사본에서 바뀌었던 것을 되돌린 파일, 그대로 둔 파일
+  // 포크에서 바뀌었던 것을 되돌린 파일, 그대로 둔 파일
   reverted: string[], kept: string[], backup?: string
-  // 사본 에디터가 다시 읽어야 하는 모든 파일
+  // 포크 에디터가 다시 읽어야 하는 모든 파일
   touched: string[]
   // Burst 를 끄고 켠 에디터에 Burst 를 쓰는 코드를 반영했는지. 끌 때까지 Burst 없이 돌고 Burst 오류도 나오지 않는다
   needsBurst?: boolean
 }
 
 /**
- * [사본에서 바뀐 파일]
+ * [포크에서 바뀐 파일]
  * - 원본과 다르면서, 마지막 반영 뒤에 바뀌었거나, 그때 원본에 없었거나, 지난번에 남기기로 한 파일
- *   (폴더째 mv 로 넣으면 안쪽 파일의 시각은 하나도 바뀌지 않는다. 원본에 없던 파일이면 시각과 관계없이 사본에서 넣은 것이다)
+ *   (폴더째 mv 로 넣으면 안쪽 파일의 시각은 하나도 바뀌지 않는다. 원본에 없던 파일이면 시각과 관계없이 포크에서 넣은 것이다)
  * - .meta 는 뺀다. Unity 가 스스로 만든다. 보관할 때는 같이 복사한다 (copyFiles)
  * - 내용이 원본과 같으면 뺀다. 패키지가 같은 내용으로 다시 만드는 파일이 있다 (Firebase 의 google-services.xml 등).
  *   시각을 원본에 맞춰 두면 다음 비교에도, 반영할 때도 나오지 않는다
@@ -886,7 +886,7 @@ async function changedInCopy(slot: Slot, diff?: Change[]): Promise<string[]> {
     if (p.endsWith('.meta')) return false
     const file = join(slot.project, p), original = join(slot.source, p)
     if (!existsSync(file) || !mine(p)) return false
-    // 링크나 파일을 폴더로 바꿨으면 안쪽 파일이 따로 나온다. 양쪽 다 링크면 사본에서 고친 것이 아니다
+    // 링크나 파일을 폴더로 바꿨으면 안쪽 파일이 따로 나온다. 양쪽 다 링크면 포크에서 고친 것이 아니다
     if (lstatSync(file).isDirectory() || lstatSync(file).isSymbolicLink()) return false
     if (!existsSync(original) || statSync(file).size !== statSync(original).size || !readFileSync(file).equals(readFileSync(original))) return true
     utimesSync(file, statSync(original).atime, statSync(original).mtime)
@@ -920,7 +920,7 @@ export async function copyFiles(paths: string[], from: string, to: string): Prom
 }
 
 /**
- * [사본에서 고친 파일 보관]
+ * [포크에서 고친 파일 보관]
  * - 반환값: 보관한 폴더. 보관할 파일이 없으면 undefined
  */
 export async function backupFiles(name: string, paths: string[], from: string): Promise<string | undefined> {
@@ -936,7 +936,7 @@ function newBackupDir(name: string): string {
 
 /**
  * [전에 고친 파일 안내]
- * - 이 이름의 사본에서 고친 파일이 보관돼 있으면 가장 최근 폴더를 알린다
+ * - 이 이름의 포크에서 고친 파일이 보관돼 있으면 가장 최근 폴더를 알린다
  * - source 를 주면 같은 프로젝트를 다른 번호로 연 슬롯(이름-2 등)의 것도 알린다. 다시 열 때 번호가 달라질 수 있다
  */
 export function editsHint(name: string, source?: string): string {
@@ -946,16 +946,16 @@ export function editsHint(name: string, source?: string): string {
     const last = readdirSync(join(EDITS, n)).filter(d => !d.startsWith('.')).sort().at(-1)
     return last ? [join(EDITS, n, last)] : []
   })
-  return found.length > 0 ? `\n전에 사본에서 고친 파일은 들어 있지 않음 (다른 세션이 고친 것일 수도 있음). 보관: ${found.join(', ')}` : ''
+  return found.length > 0 ? `\n전에 포크에서 고친 파일은 들어 있지 않음 (다른 세션이 고친 것일 수도 있음). 보관: ${found.join(', ')}` : ''
 }
 
 /**
- * [원본 변경을 사본에 반영]
+ * [원본 변경을 포크에 반영]
  * - 바뀐 파일만 복사한다. 수정 시각을 그대로 옮겨야 Unity 가 바뀐 파일만 다시 임포트한다
- * - 사본에서 직접 고친 파일은 원본으로 되돌리고, 고친 내용은 보관 폴더에 남긴다. keep 이면 되돌리지 않는다
- * - manifest.json 은 원본 내용에 사본의 pipeline 항목만 더해 쓴다. 통째로 덮으면 pipeline 이 빠져 CLI 연결이 끊긴다
- * - packages-lock.json 은 원본에서 바뀌었을 때만 새로 쓴다. 사본 에디터가 pipeline 을 더해 다시 저장하므로 내용은 늘 다르다
- * - 실패할 수 있는 설정 파일부터 쓴다. 코드를 복사한 뒤 실패하면 그 코드를 다음부터 사본에서 고친 것으로 보고 옛 내용을 남긴다
+ * - 포크에서 직접 고친 파일은 원본으로 되돌리고, 고친 내용은 보관 폴더에 남긴다. keep 이면 되돌리지 않는다
+ * - manifest.json 은 원본 내용에 포크의 pipeline 항목만 더해 쓴다. 통째로 덮으면 pipeline 이 빠져 CLI 연결이 끊긴다
+ * - packages-lock.json 은 원본에서 바뀌었을 때만 새로 쓴다. 포크 에디터가 pipeline 을 더해 다시 저장하므로 내용은 늘 다르다
+ * - 실패할 수 있는 설정 파일부터 쓴다. 코드를 복사한 뒤 실패하면 그 코드를 다음부터 포크에서 고친 것으로 보고 옛 내용을 남긴다
  */
 export async function syncSlot(slot: Slot, keep: boolean): Promise<SyncResult> {
   const diff = await compare(slot), inCopy = await changedInCopy(slot, diff)

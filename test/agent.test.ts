@@ -12,7 +12,7 @@ const agent = join(import.meta.dirname, '../agent')
 const tmp = mkdtempSync(join(tmpdir(), 'rt-unity-'))
 after(() => removePath(tmp))
 
-// 소스만 고치고 다시 만들지 않으면 사본에는 이전 동작이 들어간다
+// 소스만 고치고 다시 만들지 않으면 포크에는 이전 동작이 들어간다
 test('기기 ID 라이브러리는 지금 소스로 만든 것이다 (아니면 npm run build:device-id)', () => {
   const hash = createHash('sha256').update(readFileSync(join(agent, 'device_id.c'))).digest('hex')
   for (const f of ['device-id.dylib', 'device-id.dll']) assert.ok(readFileSync(join(agent, f)).includes(`source:${hash}`), f)

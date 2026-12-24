@@ -91,7 +91,7 @@ async function each<T>(items: T[], work: (item: T) => Promise<void>): Promise<vo
 
 /**
  * [파일 하나 복사]
- * - 수정 시각은 Windows 가 그대로 옮긴다. 읽기 전용(Perforce 등)도 옮겨지므로 푼다. 사본에서는 Unity 와 AI 가 고칠 수 있어야 한다
+ * - 수정 시각은 Windows 가 그대로 옮긴다. 읽기 전용(Perforce 등)도 옮겨지므로 푼다. 포크에서는 Unity 와 AI 가 고칠 수 있어야 한다
  */
 export async function copyWritable(from: string, to: string, readonly = true): Promise<void> {
   await copyFile(from, to)
@@ -122,12 +122,12 @@ const DATABASES = ['ArtifactDB', 'SourceAssetDB']
 /**
  * [폴더를 통째로 복사]
  * - NTFS 에서는 내용을 모두 복사한다. Dev Drive(ReFS)면 Windows 11 24H2 부터 Windows 가 복제로 처리해 용량을 쓰지 않는다 (실측)
- * - 링크는 가리키는 내용을 복사한다. 사본에서 고쳐도 원본이 바뀌지 않는다
+ * - 링크는 가리키는 내용을 복사한다. 포크에서 고쳐도 원본이 바뀌지 않는다
  * - 폴더에 바로 든 파일부터 한다. Library 의 데이터베이스가 그 파일이고, 거기에 적힌 결과물은 하위 폴더에 있다.
  *   순서가 반대면 복사하는 사이 생긴 결과물이 데이터베이스에만 있게 된다
  * - 복사하는 사이 원본에서 지워진 파일은 넘어간다
  * - library: Unity 가 다시 만들 수 있는 폴더인지. 원본 Unity 가 잡고 있어 읽을 수 없는 파일은 넘어가고, 잠금 파일은 가져가지 않는다
- * - 반환값: locked 잡혀 있어 넘어간 파일, long 사본에서 전체 경로가 260자를 넘는 파일
+ * - 반환값: locked 잡혀 있어 넘어간 파일, long 포크에서 전체 경로가 260자를 넘는 파일
  */
 export async function copyTree(from: string, to: string, library: boolean): Promise<{ locked: string[], long: string[] }> {
   const locked: string[] = []
@@ -161,16 +161,16 @@ export async function assertSpace(folders: string[], to: string): Promise<void> 
   if (build >= 26100 && folders.every(f => statSync(f).dev === dev) && (await helper(['format', to])).trim() === 'ReFS') return
   const need = (await Promise.all(folders.map(f => tree(f, [''], true)))).flat().reduce((sum, e) => sum + e.size, 0)
   const { bavail, bsize } = statfsSync(to), free = bavail * bsize, gb = (n: number) => (n / 1e9).toFixed(1)
-  if (need > free) throw new Error(`디스크 공간이 모자람. 사본에 ${gb(need)}GB 가 필요한데 ${gb(free)}GB 남음 (${to})\n공간이 있는 드라이브의 폴더를 환경 변수 UNITY_RT_HOME 으로 지정할 수 있음`)
+  if (need > free) throw new Error(`디스크 공간이 모자람. 포크에 ${gb(need)}GB 가 필요한데 ${gb(free)}GB 남음 (${to})\n공간이 있는 드라이브의 폴더를 환경 변수 UNITY_RT_HOME 으로 지정할 수 있음`)
 }
 
 export type Change = { path: string, kind: 'copy' | 'delete' }
 
 /**
- * [사본 폴더를 원본과 같게 만들기]
+ * [포크 폴더를 원본과 같게 만들기]
  * - 크기나 수정 시각이 다르면 바뀐 파일로 본다. Node 로 맞춘 시각은 1ms 단위라 그만큼의 차이는 같은 것으로 본다
- * - 이름은 대소문자를 구분하지 않고 비교한다. 대소문자만 바꾼 이름은 사본에 옛 이름으로 남지만 Windows 와 Unity 는 같은 파일로 본다
- * - 원본의 링크는 가리키는 내용을 옮긴다. 사본에 있는 링크는 원본에 없는 것이므로 링크만 지운다
+ * - 이름은 대소문자를 구분하지 않고 비교한다. 대소문자만 바꾼 이름은 포크에 옛 이름으로 남지만 Windows 와 Unity 는 같은 파일로 본다
+ * - 원본의 링크는 가리키는 내용을 옮긴다. 포크에 있는 링크는 원본에 없는 것이므로 링크만 지운다
  * - remove: 원본에 없는 것을 지울지. .meta 는 지우지 않는다 (slot.ts rsync)
  * - skip: 보지 않을 경로
  * - 반환값: 바뀐 파일. dryRun 이면 알려 주기만 한다
@@ -200,11 +200,11 @@ export async function mirror(source: string, project: string, dir: string, dryRu
   return [...gone.filter(e => e.kind !== 'folder').map(e => ({ path: e.path, kind: 'delete' as const })), ...changed.map(e => ({ path: e.path, kind: 'copy' as const }))]
 }
 
-// 사본 Unity 가 불러온 네이티브 플러그인(.dll)은 지우거나 덮어쓸 수 없지만 옮길 수는 있다
+// 포크 Unity 가 불러온 네이티브 플러그인(.dll)은 지우거나 덮어쓸 수 없지만 옮길 수는 있다
 function removeFile(path: string): void {
   try { unlinkSync(path) } catch (e) {
     if (isInUse(e)) moveToTrash(path)
-    // .meta 는 사본 Unity 가 먼저 지웠을 수 있다
+    // .meta 는 포크 Unity 가 먼저 지웠을 수 있다
     else if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
   }
 }

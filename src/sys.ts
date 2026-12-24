@@ -90,7 +90,7 @@ const plain = (text: string) => WINDOWS ? text.replaceAll('\\', '/').toLowerCase
 
 /**
  * [우리가 띄운 프로세스인지]
- * - pid 는 재사용되므로 명령줄에 marker(사본 경로, 뷰어 인자)가 있어야 우리 프로세스로 본다
+ * - pid 는 재사용되므로 명령줄에 marker(포크 경로, 뷰어 인자)가 있어야 우리 프로세스로 본다
  */
 export async function isAlive(pid: number | undefined, marker: string): Promise<boolean> {
   if (!pid) return false

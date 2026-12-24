@@ -1,4 +1,4 @@
-// 에디터 에이전트: 컴파일, 사본에 설치, 상태 조회, 명령
+// 에디터 에이전트: 컴파일, 포크에 설치, 상태 조회, 명령
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -7,7 +7,7 @@ import type { Slot } from './slot.ts'
 import { freePort, run } from './sys.ts'
 import { compilerPaths, editorAppPath } from './unity.ts'
 
-// 사본의 Packages 아래에만 만드는 폴더. 원본 반영(sync)에서 제외한다
+// 포크의 Packages 아래에만 만드는 폴더. 원본 반영(sync)에서 제외한다
 export const AGENT_PACKAGE = 'com.fujigraphics.unity-rt-agent'
 // 에이전트가 읽는 설정 (포트, 해상도). 에이전트가 포트를 옮기면 직접 고쳐 쓴다
 export const AGENT_CONFIG = 'Library/unity-rt.json'
@@ -40,7 +40,7 @@ PluginImporter:
 `
 // 켤 때 이 dll 을 옛 API 에서 새 API 로 바꾸는 검사에서 뺀다. 그 버전의 Unity 로 컴파일했으므로 바꿀 것이 없다
 export const AGENT_ASSET = `Packages/${AGENT_PACKAGE}/Editor/${AGENT_DLL}`
-// 사본의 기기 ID 를 바꾸는 라이브러리 (agent/device_id.c). 에이전트가 Library 에서 불러온다
+// 포크의 기기 ID 를 바꾸는 라이브러리 (agent/device_id.c). 에이전트가 Library 에서 불러온다
 const DEVICE_ID = WINDOWS ? 'device-id.dll' : 'device-id.dylib'
 const SOURCES = readdirSync(join(ROOT, 'agent')).filter(f => f.endsWith('.cs')).sort().map(f => join(ROOT, 'agent', f))
 
@@ -82,7 +82,7 @@ async function buildAgent(editorVersion: string): Promise<string> {
 }
 
 /**
- * [사본에 에이전트 설치]
+ * [포크에 에이전트 설치]
  * - 에디터를 켜기 전에 부른다. 켜진 에디터에 패키지를 더하면 전체를 다시 컴파일한다
  * - 임베디드 패키지로 넣어 에디터가 켜질 때와 도메인 리로드 뒤에 스스로 시작한다
  */

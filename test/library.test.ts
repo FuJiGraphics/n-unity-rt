@@ -1,4 +1,4 @@
-// 새 사본을 빠르게 만드는 것: 폴더 복제, Library 를 가져올 곳, 바뀐 곳만 반영
+// 새 포크를 빠르게 만드는 것: 폴더 복제, Library 를 가져올 곳, 바뀐 곳만 반영
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -50,7 +50,7 @@ test('파일이 많은 폴더도 내용, 시각, 권한, 링크까지 그대로 
   assert.deepEqual(['도구.sh', '많음/읽기 전용.txt'].map(f => statSync(join(to, f)).mode & 0o777), [0o755, 0o444])
   assert.equal(readlinkSync(join(to, '많음', '링크')), '../없는 곳')
   // 복제한 파일을 고쳐도 원본은 그대로다
-  writeFileSync(join(to, '.숨김'), '사본')
+  writeFileSync(join(to, '.숨김'), '포크')
   assert.equal(read(join(from, '.숨김')), 'h')
 })
 
@@ -104,25 +104,25 @@ async function chosen(source: string): Promise<string | undefined> {
   return found?.project
 }
 
-test('처음 켜기까지 끝난 같은 프로젝트의 사본에서 가져온다', async () => {
+test('처음 켜기까지 끝난 같은 프로젝트의 포크에서 가져온다', async () => {
   const source = project(join(base, '게임'), '원본')
   assert.equal(await chosen(source), source)
   const first = await slotOf('첫째', source, false)
   assert.equal(await chosen(source), source) // 아직 임포트가 끝나지 않았다
   writeFileSync(join(slotDir('첫째'), 'slot.json'), JSON.stringify({ ...loadSlot('첫째'), imported: true }))
   assert.equal(await chosen(source), first.project)
-  // 원본에서 플랫폼을 바꾸면 사본의 결과는 쓸 수 없다
+  // 원본에서 플랫폼을 바꾸면 포크의 결과는 쓸 수 없다
   write(join(source, 'Library/EditorUserBuildSettings.asset'), 'iOS')
   assert.equal(await chosen(source), source)
   write(join(source, 'Library/EditorUserBuildSettings.asset'), 'Android')
   // Unity 버전을 올렸을 때도 마찬가지다
   write(join(source, 'ProjectSettings/ProjectVersion.txt'), 'm_EditorVersion: 6000.4.11f1')
   assert.equal(await chosen(source), source)
-  // 다른 프로젝트의 사본은 쓰지 않는다
+  // 다른 프로젝트의 포크는 쓰지 않는다
   assert.equal(await chosen(project(join(base, '다른 게임'), '다름')), join(base, '다른 게임'))
 })
 
-test('켜지 못했거나, 다른 Unity 로 만들었거나, 맞춘 지 오래된 사본에서는 가져오지 않는다', async () => {
+test('켜지 못했거나, 다른 Unity 로 만들었거나, 맞춘 지 오래된 포크에서는 가져오지 않는다', async () => {
   const source = project(join(base, '고르기'), '원본')
   const first = await slotOf('고르기 1', source)
   const change = (patch: object) => writeFileSync(join(slotDir(first.name), 'slot.json'), JSON.stringify({ ...first, ...patch }))
@@ -147,31 +147,31 @@ test('켜지 못했거나, 다른 Unity 로 만들었거나, 맞춘 지 오래�
   } finally { editor.kill() }
 })
 
-test('다른 사본에서 만들어도 코드와 패키지 버전은 원본을 따른다', async () => {
+test('다른 포크에서 만들어도 코드와 패키지 버전은 원본을 따른다', async () => {
   const source = project(join(base, '패키지'), '원본')
   const lock = (deps: object) => JSON.stringify({ dependencies: deps })
   write(join(source, 'Packages/packages-lock.json'), lock({ 'my.git': { hash: '옛 커밋' } }))
   const first = await slotOf('패키지 1', source)
-  // 사본의 Unity 가 pipeline 을 더해 저장한 상태
+  // 포크의 Unity 가 pipeline 을 더해 저장한 상태
   writeFileSync(join(first.project, 'Packages/packages-lock.json'), lock({ 'my.git': { hash: '옛 커밋' }, 'com.unity.pipeline': { version: '1.2.0' }, 'pipeline.dep': { version: '1' } }))
-  writeFileSync(join(first.project, 'Library/ArtifactDB'), '사본에서 컴파일한 것')
-  writeFileSync(join(first.project, 'Assets/A.cs'), '사본에만 넣은 우회')
+  writeFileSync(join(first.project, 'Library/ArtifactDB'), '포크에서 컴파일한 것')
+  writeFileSync(join(first.project, 'Assets/A.cs'), '포크에만 넣은 우회')
   await later()
   write(join(source, 'Packages/manifest.json'), '{"dependencies":{"com.unity.pipeline":"0.7.0","my.new":"1.0.0"}}')
   write(join(source, 'Packages/packages-lock.json'), lock({ 'my.git': { hash: '새 커밋' }, 'com.unity.pipeline': { version: '0.7.0' } }))
   const second = await slotOf('패키지 2', source)
-  assert.equal(read(join(second.project, 'Library/ArtifactDB')), '사본에서 컴파일한 것')
+  assert.equal(read(join(second.project, 'Library/ArtifactDB')), '포크에서 컴파일한 것')
   assert.equal(read(join(second.project, 'Assets/A.cs')), 'a')
   assert.deepEqual(JSON.parse(read(join(second.project, 'Packages/manifest.json'))).dependencies, { 'com.unity.pipeline': '1.2.0', 'my.new': '1.0.0' })
   const wanted = { 'my.git': { hash: '새 커밋' }, 'com.unity.pipeline': { version: '1.2.0' }, 'pipeline.dep': { version: '1' } }
   assert.deepEqual(JSON.parse(read(join(second.project, 'Packages/packages-lock.json'))).dependencies, wanted)
-  // 이미 있던 사본에 반영할 때도 같다. 원본에서 바뀌지 않았으면 사본의 것을 그대로 둔다
+  // 이미 있던 포크에 반영할 때도 같다. 원본에서 바뀌지 않았으면 포크의 것을 그대로 둔다
   const r = await syncSlot(loadSlot('패키지 1'), false)
   assert.ok(r.changed.includes('Packages/packages-lock.json'))
   assert.deepEqual(JSON.parse(read(join(first.project, 'Packages/packages-lock.json'))).dependencies, wanted)
   writeFileSync(join(first.project, 'Packages/packages-lock.json'), lock({ ...wanted, 'com.unity.pipeline': { version: '1.2.0', depth: 0 } }))
   assert.deepEqual((await syncSlot(loadSlot('패키지 1'), false)).changed, [])
-  // 원본이 사본보다 새 pipeline 을 쓰면 그 버전을 따른다. 프로젝트 코드가 새 버전에 맞춰져 있을 수 있다
+  // 원본이 포크보다 새 pipeline 을 쓰면 그 버전을 따른다. 프로젝트 코드가 새 버전에 맞춰져 있을 수 있다
   await later()
   write(join(source, 'Packages/manifest.json'), '{"dependencies":{"com.unity.pipeline":"1.10.0"}}')
   write(join(source, 'Packages/packages-lock.json'), lock({ 'com.unity.pipeline': { version: '1.10.0' } }))
@@ -179,7 +179,7 @@ test('다른 사본에서 만들어도 코드와 패키지 버전은 원본을 �
   for (const f of ['manifest.json', 'packages-lock.json']) assert.match(read(join(first.project, 'Packages', f)), /"com.unity.pipeline":\s*(\{\s*"version":\s*)?"1\.10\.0"/)
 })
 
-test('Library 를 가져오는 동안 그 사본을 지우면 끝날 때까지 기다린다', async () => {
+test('Library 를 가져오는 동안 그 포크를 지우면 끝날 때까지 기다린다', async () => {
   const source = project(join(base, '읽는 중'), '원본')
   const first = await slotOf('읽는 중 1', source)
   const found = await findLibrary({ ...first, name: '새 슬롯' })
@@ -208,7 +208,7 @@ test('Library 가 없는 git worktree 는 같은 저장소의 다른 작업 폴�
   assert.equal(await chosen(one), undefined) // 아무 데도 없으면 Unity 가 처음부터 만든다
   project(main, '주 폴더')
   assert.equal(await chosen(one), main)
-  const copy = await slotOf('주 폴더 사본', main)
+  const copy = await slotOf('주 폴더 포크', main)
   assert.equal(await chosen(one), copy.project)
   project(one, '작업 폴더')
   assert.equal(await chosen(one), one)
@@ -225,13 +225,13 @@ test('Library 가 없는 git worktree 는 같은 저장소의 다른 작업 폴�
 // ---------------- 바뀐 곳만 반영 ----------------
 
 test('바뀐 파일이 모두 든 가장 안쪽 폴더만 훑는다', () => {
-  const source = join(base, '훑기/원본'), copy = join(base, '훑기/사본')
+  const source = join(base, '훑기/원본'), copy = join(base, '훑기/포크')
   for (const root of [source, copy]) { write(join(root, 'Assets/A/B/x.cs'), 'x'); write(join(root, 'Assets/A/C/y.cs'), 'y') }
   write(join(source, 'Assets/A/B/새 폴더/z.cs'), 'z')
   const at = (...paths: string[]) => changedRoot({ source, project: copy }, 'Assets', paths)
   assert.equal(at('Assets/A/B/x.cs'), 'Assets/A/B')
   assert.equal(at('Assets/A/B/x.cs', 'Assets/A/C/y.cs'), 'Assets/A')
-  assert.equal(at('Assets/A/B/새 폴더/z.cs'), 'Assets/A/B') // 사본에 아직 없는 폴더
+  assert.equal(at('Assets/A/B/새 폴더/z.cs'), 'Assets/A/B') // 포크에 아직 없는 폴더
   assert.equal(at('Assets/w.cs', 'Assets/A/B/x.cs'), 'Assets')
 })
 

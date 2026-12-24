@@ -53,7 +53,7 @@ export function describe(s: AgentState): string {
 /**
  * [공식 CLI 명령을 쓸 수 있는지]
  * - 컴파일 오류가 있는 채로 켠 에디터에는 CLI 서버가 없다. CLI 의 연결 오류 대신 컴파일 오류를 알린다
- * - 공식 CLI 를 부르는 명령은 모두 먼저 부른다. 사본의 서버가 없으면 명령이 사용자 에디터로 간다 (pipelineStarted)
+ * - 공식 CLI 를 부르는 명령은 모두 먼저 부른다. 포크의 서버가 없으면 명령이 사용자 에디터로 간다 (pipelineStarted)
  * - 반환값: 지금 상태
  */
 export async function requireCli(slot: Slot): Promise<AgentState> {

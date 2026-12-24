@@ -19,13 +19,13 @@ const USAGE = `사용법: unity-rt <명령> [슬롯] [인자]
 
 열고 닫기
   open [프로젝트 폴더] [--name 이름 | --new]
-                                       열기. 사본을 만들고 Unity 를 켠다. 이미 열려 있으면 원본의 최신 코드를 반영 (--new: 이미 연 것과 따로 하나 더)
-  close                                지금 끄기. 다음에 쓸 사본 하나는 남기고, 추가로 연 사본은 지운다. 안 쓰면 자동으로 되므로 보통은 필요 없음
-  clean [슬롯]                         안 쓰는 사본을 지금 모두 지우기. 슬롯을 쓰면 그것만 지운다. 고친 파일은 보관한다
-  protect, unprotect                   삭제 방지 켜기, 끄기. 켠 사본은 자동 정리와 clean, close 가 지우지 않는다
-  restart                              Unity 를 껐다 켜기. 무한 루프 등으로 멈췄을 때 쓴다. 원본의 최신 코드를 반영하고 사본에서 고친 파일은 둔다
+                                       열기. 포크를 만들고 Unity 를 켠다. 이미 열려 있으면 원본의 최신 코드를 반영 (--new: 이미 연 것과 따로 하나 더)
+  close                                지금 끄기. 다음에 쓸 포크 하나는 남기고, 추가로 연 포크는 지운다. 안 쓰면 자동으로 되므로 보통은 필요 없음
+  clean [슬롯]                         안 쓰는 포크를 지금 모두 지우기. 슬롯을 쓰면 그것만 지운다. 고친 파일은 보관한다
+  protect, unprotect                   삭제 방지 켜기, 끄기. 켠 포크는 자동 정리와 clean, close 가 지우지 않는다
+  restart                              Unity 를 껐다 켜기. 무한 루프 등으로 멈췄을 때 쓴다. 원본의 최신 코드를 반영하고 포크에서 고친 파일은 둔다
   status, list                         상태, 모든 슬롯
-  memo ['내용']                        사본의 제목 메모 쓰기 (로그인한 계정 등). 내용 없이 쓰면 모든 메모 보기, '' 는 지우기
+  memo ['내용']                        포크의 제목 메모 쓰기 (로그인한 계정 등). 내용 없이 쓰면 모든 메모 보기, '' 는 지우기
 
 게임 조작
   play [--scene 경로] [--until '식' [--pause] [--speed 배수|max]] [--fast]
@@ -54,7 +54,7 @@ const USAGE = `사용법: unity-rt <명령> [슬롯] [인자]
                                        C# 식이 참이 될 때까지 대기 (--pause: 그 프레임에서 멈춤, --speed: 그동안만 빠르게). 일시정지 상태면 이어서 진행한다
 
 코드
-  sync [--play] [--keep]               원본 코드 반영, 컴파일 결과까지 대기 (--play: 정지 후 반영하고 다시 시작. --scene, --fast 도 쓸 수 있다. --keep: 사본에서 고친 파일 유지)
+  sync [--play] [--keep]               원본 코드 반영, 컴파일 결과까지 대기 (--play: 정지 후 반영하고 다시 시작. --scene, --fast 도 쓸 수 있다. --keep: 포크에서 고친 파일 유지)
   unity <인자...>                      공식 Unity CLI 의 unity command 실행
 
 게임에서 새로 난 오류는 어느 명령이든 끝날 때 한 번 알린다
@@ -169,16 +169,16 @@ async function pickSlot(cmd: string, p: Parsed, [min, max] = OPTIONS[cmd].args):
   if (some.length > 0) throw new Error(`어느 슬롯인지 정할 수 없음. 이름을 붙여 다시 실행: ${some.join(', ')}`)
   // 다른 프로젝트의 슬롯을 골라 쓰라고 권하지 않는다
   throw new Error(['이 세션이 연 것이 없음. 열기: unity-rt open <프로젝트 폴더>',
-    ...existsSync(EDITS) ? [`지운 사본에서 고친 파일: ${EDITS}`] : [],
+    ...existsSync(EDITS) ? [`지운 포크에서 고친 파일: ${EDITS}`] : [],
     ...names.length > 0 ? [`다른 슬롯: ${names.map(n => `${n} (${loadSlot(n).source})`).join(', ')}`] : []].join('\n'))
 }
 
 function reportSync(r: SyncResult): void {
   const n = r.changed.length
   out(n === 0 ? '[rt] 원본에서 바뀐 파일 없음' : `[rt] 원본 변경 ${n}개 반영${n <= 10 ? `: ${r.changed.join(', ')}` : ''}`)
-  if (r.reverted.length > 0) out(`[rt] 사본에서 바뀐 파일 ${r.reverted.length}개를 원본으로 되돌림: ${r.reverted.slice(0, 10).join(', ')} (바뀐 내용 보관: ${r.backup})`)
+  if (r.reverted.length > 0) out(`[rt] 포크에서 바뀐 파일 ${r.reverted.length}개를 원본으로 되돌림: ${r.reverted.slice(0, 10).join(', ')} (바뀐 내용 보관: ${r.backup})`)
   if (r.needsBurst) out('[rt] 반영한 코드에 [BurstCompile] 이 있지만 이 Unity 는 Burst 를 끄고 켰음. Burst 오류도 나오지 않는다. Burst 로 확인하려면: unity-rt restart')
-  if (r.kept.length > 0) out(`[rt] 사본에서 바뀐 파일 ${r.kept.length}개는 그대로 둠: ${r.kept.slice(0, 10).join(', ')}`)
+  if (r.kept.length > 0) out(`[rt] 포크에서 바뀐 파일 ${r.kept.length}개는 그대로 둠: ${r.kept.slice(0, 10).join(', ')}`)
 }
 
 const syncText = (r: SyncResult) => `바뀐 코드 반영${r.changed.length > 0 ? ` (파일 ${r.changed.length}개)` : ''}`
@@ -189,13 +189,13 @@ const syncText = (r: SyncResult) => `바뀐 코드 반영${r.changed.length > 0 
  */
 function leftOutText(slot: Slot, { paths, backups }: NonNullable<Slot['leftOut']>): string {
   const links = [...new Set(paths.map(p => notFolderAbove(slot.project, p)))].filter(d => d !== undefined && lstatSync(join(slot.project, d)).isSymbolicLink())
-  return [`사본을 새로 만들면서 전에 고친 파일 ${paths.length}개를 넣지 않음 (그사이 원본이 바뀌었거나 심볼릭 링크 폴더 안): ${paths.slice(0, 10).join(', ')}`,
+  return [`포크를 새로 만들면서 전에 고친 파일 ${paths.length}개를 넣지 않음 (그사이 원본이 바뀌었거나 심볼릭 링크 폴더 안): ${paths.slice(0, 10).join(', ')}`,
     `고친 내용 보관: ${backups.join(', ')}`,
-    ...links.length > 0 ? [`주의: ${links.join(', ')} 는 원본과 같은 폴더라 여기에 쓰면 원본이 바뀜. 사본에서 링크를 지우고 실제 폴더로 복사한 뒤 넣기`] : []].join('\n')
+    ...links.length > 0 ? [`주의: ${links.join(', ')} 는 원본과 같은 폴더라 여기에 쓰면 원본이 바뀜. 포크에서 링크를 지우고 실제 폴더로 복사한 뒤 넣기`] : []].join('\n')
 }
 
 /**
- * [남겨 둔 사본을 열지 않고 쓰는 것 막기]
+ * [남겨 둔 포크를 열지 않고 쓰는 것 막기]
  * - 며칠 전 코드와 이전 세션의 임시 코드가 들어 있을 수 있다. open 이 원본을 반영한다
  * - 얼마 전까지 쓴 것은 앱을 다시 시작해 세션이 바뀐 것일 수 있어 이어서 쓴다. 열다가 끊긴 것(isStale)은 다시 연다
  */
@@ -203,14 +203,14 @@ async function assertOpened(name: string): Promise<void> {
   const me = await findSession()
   const left = Date.now() - lastUsed(name) > COPY_MS && loadSlot(name).created && !(await liveOwners(name)).some(o => o.pid === me?.pid)
   if (left || isStale(name))
-    throw new Error(`전에 쓰고 남겨 둔 사본이라 지금 원본과 다를 수 있음. 먼저 열기: unity-rt open ${name}`)
+    throw new Error(`전에 쓰고 남겨 둔 포크라 지금 원본과 다를 수 있음. 먼저 열기: unity-rt open ${name}`)
 }
 
 const PUT_BACK = '필요하면 다시 넣고 unity-rt sync --keep. 필요 없으면 같은 명령을 다시 실행'
 
 /**
  * [게임이나 Unity 를 쓰는 명령의 슬롯 준비]
- * - 사본을 새로 만들면서 빠진 파일이 있으면 한 번 실패한다. 로그인을 건너뛰는 코드가 빠진 채로 시작하면 실제 서버에 붙는다
+ * - 포크를 새로 만들면서 빠진 파일이 있으면 한 번 실패한다. 로그인을 건너뛰는 코드가 빠진 채로 시작하면 실제 서버에 붙는다
  */
 async function ready(name: string): Promise<Slot> {
   await assertOpened(name)
@@ -263,7 +263,7 @@ async function open(p: Parsed): Promise<void> {
     fresh = !slotExists(name) && await registerSlot(source, name)
     if (!fresh) assertSource(name, source)
     await oldEditor(loadSlot(name))
-    // 열다가 끊겨 아직 원본을 반영하지 않은 사본은 아무도 쓴 적이 없는 것이다. 처음 여는 것과 같이 한다
+    // 열다가 끊겨 아직 원본을 반영하지 않은 포크는 아무도 쓴 적이 없는 것이다. 처음 여는 것과 같이 한다
     const stale = isStale(name)
     known = !stale && (await liveOwners(name)).some(o => o.pid === me?.pid)
     others = !stale && await usedByOthers(name)
@@ -275,16 +275,16 @@ async function open(p: Parsed): Promise<void> {
   const before = loadSlot(name)
   const on = await isAlive(before.editorPid, before.project), now = on ? await askAgent(before) : undefined
   const free = on ? 100 : await freeMemory()
-  if (free < LOW_MEMORY) info(`[rt] 여유 메모리가 ${free}% 라 컴퓨터가 느려질 수 있음. 다 쓴 사본 끄기: unity-rt close <슬롯> (unity-rt list 로 확인)`)
-  // 원본을 반영하면 안 되는 이유. 다른 세션의 작업, 실행 중인 게임, 이 세션이 사본에 넣은 코드, 삭제 방지를 켠 사본에서 고친 것을 지킨다
+  if (free < LOW_MEMORY) info(`[rt] 여유 메모리가 ${free}% 라 컴퓨터가 느려질 수 있음. 다 쓴 포크 끄기: unity-rt close <슬롯> (unity-rt list 로 확인)`)
+  // 원본을 반영하면 안 되는 이유. 다른 세션의 작업, 실행 중인 게임, 이 세션이 포크에 넣은 코드, 삭제 방지를 켠 포크에서 고친 것을 지킨다
   const edited = (known || isProtected(name)) && (await copyEdits(before)).length > 0 ? ' --keep' : ''
   const skip = fresh || !before.created ? undefined
     : others ? `다른 세션도 쓰는 중이라 원본 변경은 반영하지 않음. 따로 쓰려면: unity-rt open --name <다른 이름>`
       : now?.kind === 'ok' && now.state.isPlaying ? `게임이 실행 중이라 원본 변경은 반영하지 않음. 반영하고 다시 시작: unity-rt sync ${name} --play${edited}`
-        : edited ? `사본에서 고친 파일이 있어 원본 변경은 반영하지 않음. 고친 파일을 두고 반영: unity-rt sync ${name} --keep` : undefined
+        : edited ? `포크에서 고친 파일이 있어 원본 변경은 반영하지 않음. 고친 파일을 두고 반영: unity-rt sync ${name} --keep` : undefined
   if (skip) setStale(name, false)
   let empty = !before.created
-  // 이전 세션이 고친 파일은 넣지 않는다. 사본이 남아 있을 때 원본으로 되돌리는 것과 같다. 삭제 방지를 켠 사본은 그대로 넣는다
+  // 이전 세션이 고친 파일은 넣지 않는다. 포크가 남아 있을 때 원본으로 되돌리는 것과 같다. 삭제 방지를 켠 포크는 그대로 넣는다
   const leave = !known && !others && !isProtected(name)
   try {
     if (!fresh && empty && leave) {
@@ -293,7 +293,7 @@ async function open(p: Parsed): Promise<void> {
     }
     if (empty || skip) {
       await ensureSlot(name, info)
-      // 기다리는 사이 화면의 다시 켜기가 사본을 만들었으면 이전 세션이 고친 파일이 들어 있다
+      // 기다리는 사이 화면의 다시 켜기가 포크를 만들었으면 이전 세션이 고친 파일이 들어 있다
       if (isStale(name) && leave) await sync(name, false, false)
       setStale(name, false)
     } else await sync(name, false, false)
@@ -310,7 +310,7 @@ async function open(p: Parsed): Promise<void> {
   if (hint) out(`[rt] ${hint}`)
   // 'open && play' 로 묶어 실행해도 빠진 채로 시작하지 않게 실패로 끝낸다
   if (slot.leftOut) { out(`[rt] ${leftOutText(slot, slot.leftOut)}\n${PUT_BACK}`); process.exitCode = 1 }
-  out(`슬롯: ${name}\n화면: ${viewerUrl(slot)}\n사본: ${slot.project}`)
+  out(`슬롯: ${name}\n화면: ${viewerUrl(slot)}\n포크: ${slot.project}`)
   const r = await askAgent(slot)
   if (r.kind === 'ok') {
     out(`상태: ${describe(r.state)}`)
@@ -328,9 +328,9 @@ async function open(p: Parsed): Promise<void> {
  */
 async function sync(name: string, keep: boolean, replay: boolean, note?: string): Promise<void> {
   if (keep) await assertOpened(name)
-  // 열다가 끊긴 사본은 아직 아무도 쓴 적이 없다. 남아 있는 것은 이전 세션이 고친 것이라 보관하고 되돌린다
+  // 열다가 끊긴 포크는 아직 아무도 쓴 적이 없다. 남아 있는 것은 이전 세션이 고친 것이라 보관하고 되돌린다
   if (!keep && !isStale(name) && await usedByOthers(name) && (await copyEdits(loadSlot(name))).length > 0)
-    throw new Error(`다른 세션도 쓰는 중인 사본에 고친 파일이 있어 원본으로 되돌리지 않음. 고친 파일을 두고 반영: unity-rt sync ${name} --keep`)
+    throw new Error(`다른 세션도 쓰는 중인 포크에 고친 파일이 있어 원본으로 되돌리지 않음. 고친 파일을 두고 반영: unity-rt sync ${name} --keep`)
   let synced: SyncResult | undefined
   // 꺼졌는지는 잠금 안에서 본다. 기다리는 동안 다른 rt 가 켰으면 켜진 에디터에 반영해야 한다
   const unlock = await lockSlot(name, info)
@@ -368,10 +368,10 @@ async function status(name: string, asJson: boolean): Promise<void> {
     : !editorAlive ? `꺼짐${slot.failed ? ` - ${slot.failed.title}\n${slot.failed.detail}` : slot.stopped ? ` - ${slot.stopped.why}` : ''}`
     : reply?.kind !== 'ok' ? (reply?.kind === 'slow' ? '에디터가 바쁨' : '코드를 다시 불러오는 중')
       : reply.state.isCompiling ? '컴파일 중' : reply.state.compileFailed ? `컴파일 오류\n${reply.state.compileErrors.join('\n')}` : describe(reply.state)
-  out(`슬롯: ${name} (원본 ${slot.source})\n상태: ${text}\n화면: ${viewer ? `${viewerUrl(slot)} (열린 탭 ${viewer.tabs}개)` : '꺼짐'}\n사본: ${slot.created ? slot.project : '아직 없음. 켤 때 만들고, 전에 고친 파일이 있으면 같이 넣음'}`)
+  out(`슬롯: ${name} (원본 ${slot.source})\n상태: ${text}\n화면: ${viewer ? `${viewerUrl(slot)} (열린 탭 ${viewer.tabs}개)` : '꺼짐'}\n포크: ${slot.created ? slot.project : '아직 없음. 켤 때 만들고, 전에 고친 파일이 있으면 같이 넣음'}`)
   reportNotes(slot, reply?.kind === 'ok' ? reply.state : undefined)
   const edits = await copyEdits(slot)
-  if (edits.length > 0) out(`사본에서 바뀐 파일: ${edits.slice(0, 20).join(', ')}`)
+  if (edits.length > 0) out(`포크에서 바뀐 파일: ${edits.slice(0, 20).join(', ')}`)
   out(`마지막 사용: ${ago(idle)}, 쓰는 세션 ${owners.length}개${isProtected(name) ? ', 삭제 방지 켜짐' : ''}`)
 }
 
@@ -420,12 +420,12 @@ function printMemos(all: (Memo & { name: string })[]): void {
 }
 
 /**
- * [지운 사본의 메모]
+ * [지운 포크의 메모]
  * - 보기와 지우기만 된다. 슬롯이 없어 새로 쓸 곳이 없다
  * - 이름이 같은 다른 프로젝트의 메모도 있으면 지우지 않는다. 어느 것인지 알 수 없다
  */
 function oldMemo(name: string, text: string | undefined): void {
-  if (text) throw new Error(`지운 사본이라 메모를 쓸 수 없음: ${name}. 메모를 지우려면: unity-rt memo ${name} ''`)
+  if (text) throw new Error(`지운 포크라 메모를 쓸 수 없음: ${name}. 메모를 지우려면: unity-rt memo ${name} ''`)
   const all = allMemos().filter(m => m.name === name)
   if (text === undefined) return printMemos(all)
   if (all.length > 1) throw new Error(`이름이 같은 메모가 여러 개라 지우지 않음. 지울 프로젝트를 ${name} 이름으로 연 뒤 다시 실행: ${all.map(m => m.source).join(', ')}`)
@@ -500,7 +500,7 @@ async function turnOff(name: string, why: string, then?: () => Promise<void>): P
 async function close(name: string): Promise<void> {
   if (copyLife(loadSlot(name)) === COPY_MS) return remove(name)
   await turnOff(name, '요청으로 껐어요.', async () => { await stopViewer(loadSlot(name)); await release(name) })
-  out(`[rt] 끔: ${name}. ${isProtected(name) ? '삭제 방지가 켜져 있어 사본은 남겨 둠' : `다음에 쓰도록 사본은 남겨 둠. 지우기: unity-rt clean ${name}`}`)
+  out(`[rt] 끔: ${name}. ${isProtected(name) ? '삭제 방지가 켜져 있어 포크는 남겨 둠' : `다음에 쓰도록 포크는 남겨 둠. 지우기: unity-rt clean ${name}`}`)
 }
 
 /**
@@ -511,7 +511,7 @@ async function remove(name: string): Promise<void> {
   await turnOff(name, '요청으로 껐어요.', async () => {
     await stopViewer(loadSlot(name))
     const backup = await removeSlot(name)
-    out(`[rt] 끄고 사본을 지움: ${name}${backup ? `. 사본에서 고친 파일 보관: ${backup}` : ''}`)
+    out(`[rt] 끄고 포크를 지움: ${name}${backup ? `. 포크에서 고친 파일 보관: ${backup}` : ''}`)
   })
   await emptyTrash()
 }
@@ -519,14 +519,14 @@ async function remove(name: string): Promise<void> {
 async function clean(now: boolean): Promise<void> {
   const all = await tidy(now)
   const removed = all.filter(t => t.removed)
-  out(removed.length === 0 ? '지울 사본 없음' : `안 쓰는 사본 ${removed.length}개를 지움`)
+  out(removed.length === 0 ? '지울 포크 없음' : `안 쓰는 포크 ${removed.length}개를 지움`)
   for (const t of all) out(`  ${t.name}: ${t.removed ? `지움${t.backup ? `. 고친 파일 보관: ${t.backup}` : ''}` : `슬롯은 남김 - ${t.why}`}`)
 }
 
 /**
  * [Unity 다시 켜기]
- * - 끈 사이 원본의 최신 코드를 반영한다. 켜질 때 멈추는 코드가 사본에 들어갔으면 그대로는 또 멈춘다
- * - 열다가 끊긴 사본이어도 막지 않는다. Unity 가 멈춰 있으면 open 이 끝나지 못한다. 이전 세션이 고친 파일은 open 과 같이 보관하고 되돌린다
+ * - 끈 사이 원본의 최신 코드를 반영한다. 켜질 때 멈추는 코드가 포크에 들어갔으면 그대로는 또 멈춘다
+ * - 열다가 끊긴 포크여도 막지 않는다. Unity 가 멈춰 있으면 open 이 끝나지 못한다. 이전 세션이 고친 파일은 open 과 같이 보관하고 되돌린다
  */
 async function restart(name: string): Promise<void> {
   const stale = isStale(name)
@@ -661,7 +661,7 @@ const reportMet = (r: Met, paused: boolean) =>
 
 /**
  * [게임을 쓰는 명령]
- * - 잘못 쓴 옵션은 여기서 바로 실패한다. 꺼진 사본이면 켜는 데 수십 초가 걸린다
+ * - 잘못 쓴 옵션은 여기서 바로 실패한다. 꺼진 포크면 켜는 데 수십 초가 걸린다
  * - 반환값: 준비된 슬롯에서 할 일
  */
 function game(cmd: string, p: Parsed): (slot: Slot) => Promise<void> {

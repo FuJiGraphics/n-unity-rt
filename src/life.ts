@@ -2,7 +2,7 @@
 // - 켜기: rt 명령이 슬롯을 쓰려는데 꺼져 있으면 켠다 (ensureSlot). 뷰어를 먼저 띄워 켜는 과정도 화면에 보인다
 // - 끄기: 뷰어 서버가 판단한다 (stopReason)
 //   1. 20분 동안 쓰지 않거나, 슬롯을 쓴 AI 세션이 모두 끝남: 에디터를 끈다. 뷰어는 남아 꺼진 이유와 다시 켜기를 보여 준다
-//   2. 마지막으로 쓰고 2시간이 지남: 남겨 둘 사본이 아니면 지운다 (copyLife, tidy.ts). 쓰던 세션도 끝났으면 뷰어도 끝난다
+//   2. 마지막으로 쓰고 2시간이 지남: 남겨 둘 포크가 아니면 지운다 (copyLife, tidy.ts). 쓰던 세션도 끝났으면 뷰어도 끝난다
 // - 뷰어가 비정상 종료되면 에디터 안 에이전트가 요청이 끊긴 것을 보고 에디터를 스스로 끈다 (agent/RtAgent.cs)
 import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -18,9 +18,9 @@ import { isLinkedWorktree } from './worktree.ts'
 const IDLE_MIN = Number(process.env.UNITY_RT_IDLE_MIN ?? 20)
 if (!(IDLE_MIN > 0)) throw new Error(`UNITY_RT_IDLE_MIN 은 0 보다 큰 분 단위 숫자여야 함: ${process.env.UNITY_RT_IDLE_MIN}`)
 export const IDLE_MS = IDLE_MIN * 60_000
-// 두 번째부터의 사본은 잠시 쉬었다 이어 할 때는 남아 있고, 하루 작업이 끝난 뒤에는 남지 않을 만큼만 둔다
+// 두 번째부터의 포크는 잠시 쉬었다 이어 할 때는 남아 있고, 하루 작업이 끝난 뒤에는 남지 않을 만큼만 둔다
 export const COPY_MS = Number(process.env.UNITY_RT_COPY_MIN ?? 120) * 60_000
-// 다음에 열 때 쓸 사본. 새로 만들면 큰 프로젝트에서 몇 분이 걸린다 (실측: 남아 있으면 20초, 새로 만들면 80초부터)
+// 다음에 열 때 쓸 포크. 새로 만들면 큰 프로젝트에서 몇 분이 걸린다 (실측: 남아 있으면 20초, 새로 만들면 80초부터)
 const NEXT_COPY_MS = 14 * 24 * 3600_000
 // 앱을 다시 시작하면 같은 대화라도 세션 프로세스가 바뀐다. 이 시간 안에 다시 쓰면 이어진다
 export const OWNER_GRACE_MS = Number(process.env.UNITY_RT_GRACE_SEC ?? 180) * 1000
@@ -89,7 +89,7 @@ export async function claim(name: string): Promise<void> {
 
 /**
  * [쓰는 세션에서 빼기]
- * - 사본을 남기고 끌 때 부른다. 빼지 않으면 이 세션이 끝날 때까지 다른 세션이 남은 사본을 쓰지 못하고 새로 만든다
+ * - 포크를 남기고 끌 때 부른다. 빼지 않으면 이 세션이 끝날 때까지 다른 세션이 남은 포크를 쓰지 못하고 새로 만든다
  */
 export async function release(name: string): Promise<void> {
   const session = await findSession()
@@ -112,7 +112,7 @@ export async function isBusy(name: string): Promise<boolean> {
 
 /**
  * [읽는 중 표시]
- * - 이 사본의 Library 로 다른 사본을 만드는 동안 지워지거나 바뀌지 않게 한다. 이 사본의 잠금 안에서 부른다
+ * - 이 포크의 Library 로 다른 포크를 만드는 동안 지워지거나 바뀌지 않게 한다. 이 포크의 잠금 안에서 부른다
  * - 반환값: 표시 해제 함수
  */
 export async function markReading(name: string): Promise<() => void> {
@@ -120,7 +120,7 @@ export async function markReading(name: string): Promise<() => void> {
   return () => removePath(file)
 }
 
-// 사본을 지우거나, 원본을 반영하거나, Unity 를 켜기 전에 잠금 안에서 부른다. 잠금이 있는 동안에는 새로 읽기 시작하지 못한다
+// 포크를 지우거나, 원본을 반영하거나, Unity 를 켜기 전에 잠금 안에서 부른다. 잠금이 있는 동안에는 새로 읽기 시작하지 못한다
 export async function waitReaders(name: string): Promise<void> {
   while ((await alive(name, 'readers')).length > 0) await sleep(200)
 }
@@ -138,7 +138,7 @@ export async function isOpening(slot: Slot): Promise<boolean> {
 /**
  * [이전 버전 rt 로 켠 에디터인지]
  * - 에이전트는 에디터를 켤 때만 바꿀 수 있어 다시 켜야 한다. 다른 세션이 쓰는 중이면 실패한다
- * - claim 보다 먼저 부른다. 쓰지 못하는데 쓰는 세션으로 등록되면 그 세션이 자기 사본을 끄지 못한다
+ * - claim 보다 먼저 부른다. 쓰지 못하는데 쓰는 세션으로 등록되면 그 세션이 자기 포크를 끄지 못한다
  */
 export async function oldEditor(slot: Slot): Promise<boolean> {
   if (slot.editorRt && !isNewer(VERSION, slot.editorRt)) return false
@@ -189,7 +189,7 @@ async function openEditor(name: string, already: boolean, log: (s: string) => vo
     if (!slot.created) {
       step('프로젝트 복사 중')
       const { restored, warnings } = await makeCopy(name)
-      if (restored.length > 0) log(`[rt] 사본을 새로 만들면서 전에 고친 파일 ${restored.length}개를 다시 넣음: ${restored.slice(0, 10).join(', ')}`)
+      if (restored.length > 0) log(`[rt] 포크를 새로 만들면서 전에 고친 파일 ${restored.length}개를 다시 넣음: ${restored.slice(0, 10).join(', ')}`)
       for (const w of warnings) log(`[rt] 주의: ${w}`)
       slot = step('Unity 여는 중')
     }
@@ -291,7 +291,7 @@ export type StopReason = { what: 'editor' | 'copy', why: string }
 /**
  * [지금 끄거나 지워야 하는 것]
  * - 사용 중 신호(실행 중인 rt 명령, 화면을 보고 있음)가 있으면 사용 시각을 갱신한다
- * - editorOn: 에디터가 켜져 있으면 에디터를, 꺼져 있으면 사본을 판단한다
+ * - editorOn: 에디터가 켜져 있으면 에디터를, 꺼져 있으면 포크를 판단한다
  * - watching: 사용자가 보이는 상태로 화면을 열어 둠. 가려진 탭은 치지 않는다 (잊고 둔 탭 때문에 계속 켜져 있지 않게)
  * - ownersGoneAt: 소유 세션이 모두 끝난 것을 뷰어가 처음 본 시각
  */
@@ -306,10 +306,10 @@ export async function stopReason(name: string, editorOn: boolean, watching: bool
 }
 
 /**
- * [쓰지 않는 사본을 두는 시간]
- * - 삭제 방지를 켰으면 지우지 않는다. 다음 open 이 쓸 사본은 프로젝트마다 하나만 14일 동안 둔다
- * - 나머지는 2시간. 세션마다 따로 연 사본이 쌓이지 않게 한다. 원본 폴더가 없어졌거나 켜지 못한 사본도 여기에 든다
- * - 추가 git worktree 의 사본도 2시간이다. 작업마다 새로 만드는 폴더라, 하나씩 14일을 두면 그 수만큼 쌓인다
+ * [쓰지 않는 포크를 두는 시간]
+ * - 삭제 방지를 켰으면 지우지 않는다. 다음 open 이 쓸 포크는 프로젝트마다 하나만 14일 동안 둔다
+ * - 나머지는 2시간. 세션마다 따로 연 포크가 쌓이지 않게 한다. 원본 폴더가 없어졌거나 켜지 못한 포크도 여기에 든다
+ * - 추가 git worktree 의 포크도 2시간이다. 작업마다 새로 만드는 폴더라, 하나씩 14일을 두면 그 수만큼 쌓인다
  */
 export function copyLife(slot: Slot): number {
   if (isProtected(slot.name)) return Infinity
