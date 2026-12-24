@@ -7,6 +7,6 @@
     "url": "https://github.com/FuJiGraphics"
   },
   "repository": "https://github.com/FuJiGraphics/n-unity-rt",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT",
   "keywords": ["unity", "debugging", "runtime", "gamedev"]
 }

@@ -8,7 +8,7 @@
   },
   "homepage": "https://github.com/FuJiGraphics/n-unity-rt",
   "repository": "https://github.com/FuJiGraphics/n-unity-rt",
-  "license": "SEE LICENSE IN LICENSE",
+  "license": "MIT",
   "keywords": ["unity", "debugging", "runtime", "gamedev"],
   "skills": "./skills/",
   "interface": {
