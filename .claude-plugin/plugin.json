@@ -1,6 +1,6 @@
 {
   "name": "unity-rt",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Debug a Unity 6 game in the background without interrupting your open editor: run several headless copies in parallel, reproduce bugs, pause on the exact frame, inspect runtime values, and re-check fixes in seconds.",
   "author": {
     "name": "FuJiGraphics",
