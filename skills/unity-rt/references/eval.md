@@ -2,6 +2,7 @@
 
 - 한 문장이면 `return 식;`, 여러 문장이면 파일에 쓰고 `--file` 로 실행한다. 파일은 사본 `Assets` 밖에 둔다
 - 식 안의 큰따옴표 때문에 셸에서는 작은따옴표로 감싼다: `unity-rt eval 'return GameObject.Find("Player").transform.position.x;'`
+- Windows 에서는 Git Bash 로 실행하면 위와 같다. PowerShell 은 작은따옴표로 감싸도 큰따옴표를 빼고 넘기므로 `eval` 은 `--file` 로 실행하고, `wait`, `--until` 의 식에서는 큰따옴표를 `\"` 로 쓴다. 공백이 없는 식에 `<`, `>`, `&`, `|` 가 있으면 공백을 하나 넣는다
 - `Vector3` 같은 값은 필드가 많아 길게 나온다. 필요한 값만 익명 객체로 돌려준다: `return new { hp = p.Hp, x = p.transform.position.x };`
 - 같은 이름의 타입이 두 어셈블리에 있으면(`JArray` 등) 컴파일 오류가 난다. 원본 함수의 매개변수 타입을 리플렉션으로 가져와 쓴다 (`method.GetParameters()[0].ParameterType`)
 - eval 로 등록한 콜백, 만든 오브젝트는 게임 시작, 컴파일 때 사라진다. 게임을 시작한 뒤에 넣는다

@@ -9,7 +9,7 @@ description: Unity 6 프로젝트를 사본(슬롯)에서 창 없이 실행해, 
 
 ## 실행
 
-Claude Code 는 `unity-rt` 를 바로 실행할 수 있다. 명령이 없다고 나오면 이 SKILL.md 폴더 기준 `../../bin/unity-rt` 의 절대 경로로 실행한다. Codex 처럼 샌드박스가 있는 앱이면 샌드박스 밖 실행을 승인받아 실행한다 (프로세스와 localhost 를 쓴다).
+Claude Code 는 `unity-rt` 를 바로 실행할 수 있다. 명령이 없다고 나오면 이 SKILL.md 폴더 기준 `../../bin/unity-rt` 의 절대 경로로 실행한다 (PowerShell, cmd 에서는 `unity-rt.cmd`). Codex 처럼 샌드박스가 있는 앱이면 샌드박스 밖 실행을 승인받아 실행한다 (프로세스와 localhost 를 쓴다).
 
 ```bash
 unity-rt open /path/to/Project
@@ -57,6 +57,7 @@ unity-rt open /path/to/Project
    - `open` 이 출력한 메모는 전에 적은 것이다. 로그인한 뒤 실제 값과 다르면 새로 적는다. 시험용인지 알 수 없는 계정은 시험용이 아닌 것으로 본다
 4. 로그인, 서버에서 막히면 "로그인 없이는 못 한다" 로 끝내지 않는다. [references/boot.md](references/boot.md) 의 방법으로 시험한다
 5. rt 의 오류는 그대로 알린다. 포트 충돌 오류는 다른 프로그램을 지키려고 멈춘 것이므로 우회하지 않는다
+6. Windows 에서는 사본이 원본과 다른 폴더에 쓰는 것을 막지 않는다. 절대 경로에 파일을 쓰는 메뉴나 빌드 스크립트는 사본에서도 허락 없이 실행하지 않는다. 링크를 여는 버튼은 사용자 화면에 브라우저를 띄우고 복사 버튼은 사용자의 클립보드를 바꾸므로, 그것을 확인할 때만 누른다
 
 ## 흐름
 
@@ -99,7 +100,7 @@ unity-rt open /path/to/Project
 
 ## 게임 버그로 보고하면 안 되는 것
 
-- 사본에서는 다른 앱 열기(`Application.OpenURL`)와 클립보드(`GUIUtility.systemCopyBuffer`)가 막혀 있다. 창이 없어 `WaitForEndOfFrame` 코루틴도 진행되지 않을 수 있다. 여기서 멈추는 코드는 그 부분을 확인하지 못했다고 알린다
+- macOS 의 사본에서는 다른 앱 열기(`Application.OpenURL`)와 클립보드(`GUIUtility.systemCopyBuffer`)가 막혀 있다. 창이 없어 `WaitForEndOfFrame` 코루틴도 진행되지 않을 수 있다. 여기서 멈추는 코드는 그 부분을 확인하지 못했다고 알린다
 - 사본에서 잰 프레임 시간은 게임의 성능이 아니다. 창이 없고, 프로젝트 코드에 `[BurstCompile]` 이 없으면 Burst 를 끈다
 
 ## 더 읽을 것

@@ -16,7 +16,9 @@
 ## 원본과 나뉘는 것
 
 - 사본은 다른 컴퓨터에서 켠 것과 같다. 로그인 정보, 저장 파일, EditorPrefs, 키체인이 사용자 에디터와 분리되고, 저장 파일을 한 프로세스만 열 수 있는 SDK 도 여러 사본에서 동시에 쓸 수 있다. 처음 쓰는 이름이면 처음 설치한 상태로 시작하고, 로그인 정보와 저장 파일은 이름별로 남는다
-- 사본 Unity 는 사본 폴더, 전용 홈(`~/.unity-rt/homes/<이름>`), 임시 폴더에만 쓸 수 있다
+- Windows 의 자격 증명 관리자는 분리되지 않는다. Firebase Auth 처럼 여기에 로그인 정보를 저장하는 게임은 사본에서 로그아웃하면 사용자 에디터의 로그인도 지워질 수 있으므로 허락 없이 로그아웃하지 않는다
+- macOS 의 사본 Unity 는 사본 폴더, 전용 홈(`~/.unity-rt/homes/<이름>`), 임시 폴더에만 쓸 수 있다. Windows 에서는 막지 않는다
+- Windows 의 사본에는 심볼릭 링크와 junction 대신 그 내용이 들어 있어, 사본에서 고쳐도 원본이 바뀌지 않는다
 - 서버는 분리되지 않는다. 기기 ID(`SystemInfo.deviceUniqueIdentifier`)가 사본 이름마다 달라, 기기 ID 로 계정을 만드는 게임은 사용자 에디터와 다른 계정이 된다. 같은 이름이면 사본을 지우고 다시 만들어도 같은 계정이다. 계정이 더 필요하면 `open --name <다른 이름>` 으로 연다
 - `open` 이 `기기 ID 를 나누지 못함` 을 출력하면, 기기 ID 로 로그인하는 게임은 로그인하지 않는다. 사용자 에디터와 같은 계정이라 사용자 쪽 로그인이 끊길 수 있다
 - EditorPrefs 는 기본값에서 시작하고 사본끼리 같이 쓴다. 프로젝트가 EditorPrefs 로 동작을 바꾸면 필요한 값을 `eval` 로 넣는다
@@ -26,4 +28,4 @@
 - 가볍게 켜려고, 프로젝트 코드에 `[BurstCompile]` 이 없으면 Burst 를 끈다. 켤 때 한 번만 정하므로, 처음 넣었으면 `restart` 한다 (`sync` 가 알려 준다). 하는 일은 같지만 URP, 2D Animation 처럼 Burst 를 쓰는 패키지의 계산은 느려진다
 - `restart` 는 원본의 최신 코드를 반영하고, 사본에서 고친 파일은 그대로 둔다
 - 소리는 꺼진 채로 시작한다. 게임 동작에는 영향이 없다. 사용자가 듣겠다고 할 때만 `unmute` 로 켠다
-- 필요한 것: macOS, Unity 6 이상, Unity CLI(`unity`, [설치 방법](https://docs.unity.com/en-us/unity-cli/use-unity-cli)), Node 22.18 이상
+- 필요한 것: macOS 또는 Windows 10, 11 (64비트), Unity 6 이상, Unity CLI(`unity`, [설치 방법](https://docs.unity.com/en-us/unity-cli/use-unity-cli)), Node 22.18 이상

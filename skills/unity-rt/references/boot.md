@@ -8,7 +8,7 @@
 
 1. **확인할 코드 경로를 찾는다**: 기능이 실제로 거치는 함수(스펙 해석, 스탯 합산, 판정 등)를 원본 코드에서 찾는다. 같은 계산을 eval 에 다시 쓰지 않는다. 그러면 원본 코드가 아니라 내가 쓴 사본을 시험하게 된다
 2. **입력을 만든다**: 그 함수가 읽는 데이터만 eval 로 채운다
-   - 최신 서버 데이터가 필요하면 원본 에디터가 남긴 로컬 캐시(`~/Library/Preferences/unity.<회사>.<제품>.plist`, `~/Library/Application Support/<회사>/<제품>`)를 **읽기만** 해서 쓴다. 사본의 PlayerPrefs, persistentDataPath 는 원본과 따로다. 저장소 에셋은 오래된 데이터일 수 있으니 확인할 값이 들어 있는지 먼저 본다
+   - 최신 서버 데이터가 필요하면 원본 에디터가 남긴 로컬 캐시를 **읽기만** 해서 쓴다 (macOS: `~/Library/Preferences/unity.<회사>.<제품>.plist`, `~/Library/Application Support/<회사>/<제품>`, Windows: 레지스트리 `HKCU\Software\Unity\UnityEditor\<회사>\<제품>`, `%USERPROFILE%\AppData\LocalLow\<회사>\<제품>`). 사본의 PlayerPrefs, persistentDataPath 는 원본과 따로다. 저장소 에셋은 오래된 데이터일 수 있으니 확인할 값이 들어 있는지 먼저 본다
    - 매니저 싱글톤이 장면에 연결된 값을 요구하면 새로 만들지 말고 그 매니저가 있는 장면을 연다: `unity-rt unity scene open --path Assets/...` (저장하지 않는다)
 3. **eval 로 실행한다**: Play 가 필요한 코드(코루틴, 이미지 로드 등)는 그 부분만 확인하지 못했다고 알린다
 4. **되돌린다**: 바꾼 싱글톤 값, 캐시는 `finally` 에서 되돌리고 eval 이 만든 오브젝트만 지운다

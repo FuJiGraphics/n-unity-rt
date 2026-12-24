@@ -5,7 +5,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Unity-6%2B-black?logo=unity&logoColor=white" alt="Unity 6+">
   <img src="https://img.shields.io/badge/Claude%20Code%20%7C%20Codex-plugin-d97757" alt="Claude Code, Codex 플러그인">
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20(WIP)-lightgrey" alt="macOS 지원, Windows 포팅 진행 중">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey" alt="macOS, Windows 지원">
 </p>
 
 <p align="center">
@@ -22,7 +22,7 @@ unity-rt는 **프로젝트 사본을 headless Unity 인스턴스로 실행**합�
 - **빠른 피드백**: 런타임 값 조회는 0.3초, 코드 수정 후 재실행은 5.4초 걸립니다. ([측정 환경](#performance))
 - **프레임 단위 디버깅**: 조건식이 `true`가 되는 프레임에서 일시정지하고, 한 프레임씩 진행합니다.
 
-> **English**: A Claude Code and Codex plugin that lets AI debug your Unity 6 game in the background. It runs several headless copies of your project in parallel, so your open editor is never interrupted. macOS only for now, and a Windows port is in progress. Messages and docs are in Korean.
+> **English**: A Claude Code and Codex plugin that lets AI debug your Unity 6 game in the background. It runs several headless copies of your project in parallel, so your open editor is never interrupted. Works on macOS and Windows. Messages and docs are in Korean.
 
 ## 설치
 
@@ -44,7 +44,7 @@ codex plugin add unity-rt@unity-rt
 
 **요구 사항**
 
-- macOS (Apple Silicon에서 테스트, [Windows는 포팅 진행 중](#windows-포팅))
+- macOS (Apple Silicon에서 테스트) 또는 Windows 10, 11 64비트 ([Windows에서 다른 점](#windows))
 - Unity 6 이상 (6000.3, 6000.4, 6000.6에서 테스트)
 - [Unity CLI](https://docs.unity.com/en-us/unity-cli/use-unity-cli)
 - Node.js 22.18 이상
@@ -94,8 +94,8 @@ Claude Code에서는 슬래시 커맨드도 사용할 수 있습니다.
   └─ 사본 3 → headless Unity ─┘
 ```
 
-1. **복제**: APFS clone으로 프로젝트 사본을 만듭니다. 변경된 데이터만 용량을 차지합니다.
-2. **실행**: macOS sandbox 안에서 Unity를 batchmode로 실행합니다. 원본 프로젝트에는 쓰기 권한이 없습니다.
+1. **복제**: 프로젝트 사본을 만듭니다. macOS에서는 APFS clone을 사용해 변경된 데이터만 용량을 차지합니다.
+2. **실행**: Unity를 전용 홈 디렉터리에서 batchmode로 실행합니다. macOS에서는 sandbox로 원본 프로젝트에 쓰지 못하게 막습니다.
 3. **디버깅**: AI가 실행 중인 게임에 입력을 보내고, 런타임 값과 로그를 확인합니다.
 4. **재실행**: 코드를 수정하면 변경된 파일만 동기화한 뒤, 다시 컴파일해서 실행합니다.
 5. **정리**: 20분 동안 사용하지 않은 인스턴스는 자동으로 종료하고, 오래된 사본은 삭제합니다.
@@ -131,15 +131,28 @@ Claude Code에서는 슬래시 커맨드도 사용할 수 있습니다.
 - 멀티터치와 게임패드 입력은 지원하지 않습니다.
 - 에디터에서 실행하므로 프레임 타임이 실제 빌드와 다릅니다. 성능 측정용으로는 적합하지 않습니다.
 - 서버 응답처럼 실제 시간에 의존하는 로직에는 배속이 적용되지 않습니다.
-- 프로젝트가 홈 디렉터리와 다른 볼륨에 있으면, 환경 변수 `UNITY_RT_HOME`에 프로젝트와 같은 볼륨의 경로를 지정하세요.
+- macOS에서 프로젝트가 홈 디렉터리와 다른 볼륨에 있으면, 환경 변수 `UNITY_RT_HOME`에 프로젝트와 같은 볼륨의 경로를 지정하세요.
+
+<a name="windows"></a>
+### Windows에서 다른 점
+
+프로젝트 복제, 동기화, 프로세스 처리는 GitHub Actions의 Windows에서 자동으로 테스트합니다. Unity 6000.6은 라이선스 확인 단계까지 실행해 봤고, 라이선스가 필요한 Play 이후의 동작은 아직 실제 PC에서 확인하지 못했습니다. 문제가 있으면 [Issues](https://github.com/FuJiGraphics/n-unity-rt/issues)에 남겨 주세요.
+
+| 항목 | 내용 |
+|---|---|
+| **디스크 용량** | 파일을 실제로 복사하므로 사본마다 프로젝트 크기만큼 용량을 쓰고, 처음 열 때 더 오래 걸립니다. 공간이 부족하면 복사하기 전에 알려 줍니다. Windows 11 24H2 이상에서 프로젝트와 `UNITY_RT_HOME`을 같은 [Dev Drive](https://learn.microsoft.com/windows/dev-drive/)에 두면 macOS처럼 변경된 데이터만 용량을 차지합니다 |
+| **쓰기 권한** | 사본이 원본 프로젝트나 다른 폴더에 쓰는 것을 막지 않습니다. 절대 경로로 파일을 쓰는 에디터 스크립트가 있으면 주의하세요. 클립보드와 다른 앱 실행도 막지 않습니다 |
+| **로그인 정보** | PlayerPrefs, 세이브 데이터, device ID는 분리되지만 Windows 자격 증명 관리자는 함께 사용합니다. Firebase Auth처럼 여기에 로그인 정보를 저장하는 SDK는 사본에서 로그아웃하면 내 에디터에서도 로그아웃될 수 있습니다 |
+| **긴 경로** | 사본의 경로가 260자를 넘는 파일은 Unity가 읽지 못할 수 있습니다. 해당하는 파일이 있으면 열 때 알려 주며, `UNITY_RT_HOME`을 `C:\rt`처럼 짧은 경로로 지정하면 해결됩니다 |
+| **ARM64 에디터** | device ID를 분리하지 못합니다. x64 에디터를 사용하세요 |
 
 <details><summary><b>저장 위치, 권한, 네트워크</b></summary>
 
-- **저장 위치**: 프로젝트 사본, 세이브 데이터, 사본에서 수정한 파일의 백업은 `~/.unity-rt`에 저장합니다. PlayerPrefs는 제품 이름 뒤에 `(unity-rt ...)`를 붙여 `~/Library/Preferences`에 따로 저장합니다.
-- **쓰기 권한**: 사본, 인스턴스 전용 홈 디렉터리, 임시 디렉터리, Unity 라이선스와 캐시 경로에만 쓸 수 있습니다. 다른 앱 실행과 클립보드 접근은 차단합니다.
+- **저장 위치**: 프로젝트 사본, 세이브 데이터, 사본에서 수정한 파일의 백업은 `~/.unity-rt`에 저장합니다. PlayerPrefs는 제품 이름 뒤에 `(unity-rt ...)`를 붙여 macOS는 `~/Library/Preferences`, Windows는 레지스트리에 따로 저장합니다. Windows의 세이브 데이터(`persistentDataPath`)도 같은 방식으로 `AppData\LocalLow`에 저장합니다.
+- **쓰기 권한**: macOS에서는 사본, 인스턴스 전용 홈 디렉터리, 임시 디렉터리, Unity 라이선스와 캐시 경로에만 쓸 수 있습니다. 다른 앱 실행과 클립보드 접근은 차단합니다. Windows에서는 이 제한이 없습니다.
 - **인증 정보**: private 패키지를 받을 수 있도록 Git, SSH, npm, UPM 설정과 Git credential을 읽기 전용으로 사용합니다.
 - **네트워크**: 플러그인은 외부로 데이터를 전송하지 않으며, 뷰어와 CLI는 `127.0.0.1`로만 통신합니다. Unity의 패키지 다운로드와 라이선스 확인, 게임의 서버 통신은 그대로 발생합니다. AI가 읽은 로그와 스크린샷은 사용 중인 AI 서비스로 전송됩니다.
-- **바이너리**: 프로젝트 복제용 `native/clone-tree`와 device ID 분리용 `agent/device-id.dylib`가 포함되어 있습니다. 소스는 `native/clone_tree.c`, `agent/device_id.c`, 빌드 스크립트는 `package.json`에 있습니다.
+- **바이너리**: 프로젝트 복제용 `native/clone-tree`(macOS)와 device ID 분리용 `agent/device-id.dylib`, `agent/device-id.dll`이 포함되어 있습니다. 소스는 `native/clone_tree.c`, `agent/device_id.c`, 빌드 스크립트는 `package.json`에 있습니다. Windows에서는 `native/windows.cs`를 .NET Framework에 포함된 컴파일러로 빌드해 `~/.unity-rt/bin`에 저장합니다.
 </details>
 
 <details><summary><b>AI 없이 CLI로 사용하기</b></summary>
@@ -175,19 +188,6 @@ bin/unity-rt close Spinner
 
 - **버그 제보**: [Issues](https://github.com/FuJiGraphics/n-unity-rt/issues)에 Unity 버전과 `unity-rt` 출력 메시지를 함께 남겨 주세요.
 - **PR**: 올리기 전에 `npm test`를 실행해 주세요. 별도로 설치할 npm 패키지는 없습니다.
-
-### Windows 포팅
-
-**Windows 포팅을 진행하고 있습니다.** 테스트나 코드 리뷰에 참여하고 싶다면 이슈를 남겨 주세요. 포팅 대상은 다음과 같습니다.
-
-| 영역 | macOS 의존성 | 파일 |
-|---|---|---|
-| 프로젝트 복제, 동기화 | APFS clone, `cp -c`, `rsync`, `find`, `chmod` | `native/clone_tree.c`, `src/slot.ts` |
-| 샌드박스, 홈 디렉터리 분리 | `sandbox-exec`, `~/Library`, Keychain | `src/home.ts` |
-| PlayerPrefs 분리 | `~/Library/Preferences` | `src/slot.ts` |
-| device ID 분리 | `device-id.dylib` | `agent/device_id.c`, `agent/DeviceId.cs` |
-| 레거시 Input Manager 키 입력 | dyld API, 에디터 바이너리의 심볼 테이블 | `agent/GameInput.cs` |
-| 프로세스, 포트, 메모리 조회 | `ps`, `lsof`, `sysctl` | `src/sys.ts` |
 
 ## 라이선스
 
