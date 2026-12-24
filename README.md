@@ -147,7 +147,7 @@ Claude Code에서는 슬래시 커맨드도 사용할 수 있습니다.
 <a name="windows"></a>
 ### Windows에서 다른 점
 
-Windows 지원은 베타입니다. 프로젝트 복제, 동기화, 프로세스 처리는 GitHub Actions의 Windows에서 자동으로 테스트합니다. Unity 6000.6은 라이선스 확인 단계까지 실행해 봤고, 라이선스가 필요한 Play 이후의 동작은 아직 실제 PC에서 확인하지 못했습니다. 문제가 있으면 [Issues](https://github.com/FuJiGraphics/n-unity-rt/issues)에 남겨 주세요.
+Windows 지원은 베타입니다. 프로젝트 복제, 동기화, 프로세스 처리는 GitHub Actions의 Windows에서 자동으로 테스트합니다. 실제 PC에서는 [기여자](https://github.com/FuJiGraphics/n-unity-rt/pull/1)가 Windows 11, Unity 6000.3 환경에서 인스턴스 실행, Play, 버튼 클릭, 조건 대기, 런타임 값 조회, 로그, 스크린샷을 확인했습니다. 키보드 입력, 마우스 이동, 드래그, 스크롤과 다른 Unity 버전은 아직 확인하지 못했습니다. 문제가 있으면 [Issues](https://github.com/FuJiGraphics/n-unity-rt/issues)에 남겨 주세요.
 
 | 항목 | 내용 |
 |---|---|
