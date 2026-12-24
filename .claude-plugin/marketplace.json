@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "unity-rt",
-      "description": "Run a Unity 6 project in an isolated batchmode copy, watch it live with the user, pause, step, break on conditions and inspect runtime values.",
+      "description": "Test and debug a Unity 6 game in isolated background copies: press buttons, fast-forward, pause on conditions, inspect runtime values, run several copies at once, and watch it live with the user.",
       "source": "./",
       "category": "development"
     }
